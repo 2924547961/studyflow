@@ -270,3 +270,220 @@ def test_failing_new_account_does_not_cancel_healthy_worker(monkeypatch,tmp_path
             task.cancel()
             with pytest.raises(asyncio.CancelledError):await task
     asyncio.run(scenario())
+
+
+def test_poll_timeouts_preserve_session_until_transport_disconnects(monkeypatch, tmp_path):
+    from contextlib import asynccontextmanager
+    import mcp
+    import mcp.client.stdio
+    from mcp.shared.exceptions import MCPError
+    from mcp_types import REQUEST_TIMEOUT
+    from chaoxing_learning_mcp import smtp_notifications as mail
+
+    account = 'test-poll'
+    polls = []
+    delays = []
+    @asynccontextmanager
+    async def transport(*args, **kwargs):
+        yield (None, None)
+
+    class Session:
+        async def initialize(self):
+            pass
+
+        async def call_tool(self, name, args, **kwargs):
+            if name == 'setup_learning_accounts':
+                result = {'first_login': {'results': [{'logged_in': True}]}}
+            else:
+                assert name == 'learning_batch_status'
+                polls.append(name)
+                if len(polls) <= 3:
+                    raise MCPError(REQUEST_TIMEOUT, 'test timeout')
+                if len(polls) == 5:
+                    assert p._states[account]['status'] == 'ready'
+                    raise ConnectionError('test disconnect')
+                result = {'status': 'idle'}
+            return SimpleNamespace(structured_content=result)
+
+    @asynccontextmanager
+    async def session(*args):
+        yield Session()
+
+    async def sleep(delay):
+        delays.append(delay)
+        assert account in p._sessions
+
+    monkeypatch.setattr(mcp.client.stdio, 'stdio_client', transport)
+    monkeypatch.setattr(mcp, 'ClientSession', session)
+    monkeypatch.setattr(p.asyncio, 'sleep', sleep)
+    monkeypatch.setattr(p, '_sessions', {})
+    monkeypatch.setattr(p, '_states', {})
+    monkeypatch.setattr(mail, '_resolved_config', lambda aid: None)
+    monkeypatch.setattr(mail, 'notification_interval_seconds', lambda aid: 3600)
+    monkeypatch.setattr(t, '_accounts', {account: SimpleNamespace(username='fixture', password='', logged_in=False)})
+    asyncio.run(p._remote({'account_id': account, '_browser_only': True}, tmp_path, 1))
+    assert delays == [5, 10, 15, 5]
+    assert p._states[account]['worker_terminal']
+    assert account not in p._sessions
+
+
+def test_resume_starts_only_background_dispatcher(monkeypatch):
+    state = {'status': 'blocked'}
+    thread = Mock()
+    monkeypatch.setattr(b, '_state', state)
+    monkeypatch.setattr(b, '_thread', None)
+    monkeypatch.setattr(b.threading, 'Thread', Mock(return_value=thread))
+    monkeypatch.setattr(b, '_wake', Mock())
+    monkeypatch.setattr(b, '_save', Mock())
+    monkeypatch.setattr(b, 'learning_batch_status', lambda: state.copy())
+    monkeypatch.setattr(d, '_state', {})
+    monkeypatch.setattr(d.course_extension, '_pending', None)
+    step = Mock()
+    monkeypatch.setattr(b, '_step', step)
+    assert b.resume_learning_batch(restart_idle_dispatcher=True)['status'] == 'running'
+    thread.start.assert_called_once()
+    assert b.threading.Thread.call_args.kwargs['target'] is b._loop
+    step.assert_not_called()
+
+
+def test_conflicting_queue_during_start_is_not_reported_as_reused(monkeypatch):
+    p._records['c']={'account_id':'c','courses':[],'_browser_only':True}
+    p._sessions['c']=Mock()
+    assert p.add_parallel_learning_accounts([record('c')])['ok']
+    assert p.add_parallel_learning_accounts([record('c')])['results'][0]['status']=='reused'
+    rejected=p.add_parallel_learning_accounts([{'account_id':'c','courses':['different']}])
+    assert not rejected['ok'] and rejected['results'][0]['error_code']=='EXISTING_QUEUE_CONFLICT'
+    p._loop.call_soon_threadsafe.assert_called_once()
+
+
+def test_workspaces_join_one_supervisor_during_thread_start(monkeypatch):
+    monkeypatch.setattr(p,'_local_account',None)
+    monkeypatch.setattr(p,'_records',{})
+    monkeypatch.setattr(p,'_sessions',{})
+    monkeypatch.setattr(p,'_loop',None)
+    monkeypatch.setattr(p,'_thread',None)
+    monkeypatch.setattr(p,'_pending_workspace_starts',[])
+    factory=Mock()
+    monkeypatch.setattr(p.threading,'Thread',factory)
+    p.start_account_workspace('a')
+    p.start_account_workspace('b')
+    factory.assert_called_once()
+    assert [r['account_id'] for r in p._pending_workspace_starts]==['b']
+    async def scenario():
+        scheduled=Mock()
+        monkeypatch.setattr(p,'_schedule_account',scheduled)
+        task=asyncio.create_task(p._run_all([p._records['a']],p._folder,1))
+        await asyncio.sleep(0)
+        assert [c.args[0]['account_id'] for c in scheduled.call_args_list]==['a','b']
+        assert not p._pending_workspace_starts
+        task.cancel()
+        await asyncio.gather(task,return_exceptions=True)
+    asyncio.run(scenario())
+
+
+def test_local_status_timeout_recovers_without_restarting_account(monkeypatch,tmp_path):
+    start=Mock()
+    status=Mock(side_effect=[TimeoutError(),OSError(),{'status':'completed'}])
+    delays=[]
+    async def sleep(delay):
+        delays.append(delay)
+    monkeypatch.setattr(b,'start_learning_batch',start)
+    monkeypatch.setattr(b,'learning_batch_status',status)
+    monkeypatch.setattr(p.asyncio,'sleep',sleep)
+    asyncio.run(p._local(record('a'),tmp_path/'a',1))
+    start.assert_called_once()
+    assert status.call_count==3 and delays==[5,10]
+    assert p._states['a']=={'status':'completed'}
+
+
+def test_rate_update_reaches_healthy_account_while_first_is_waiting(monkeypatch):
+    import threading
+    healthy_done = threading.Event()
+    def apply(aid, name, args):
+        if aid=='a':
+            assert healthy_done.wait(2)
+            raise TimeoutError()
+        healthy_done.set()
+        return {'ok':True}
+    monkeypatch.setattr(p,'parallel_account_tool',apply)
+    result=p.set_parallel_playback_rate(2)
+    assert result['results']==[{'account_id':'a','requested_rate':2,'error_type':'TimeoutError'},
+                               {'account_id':'b','ok':True}]
+
+
+def test_expired_writer_wait_never_sends_and_does_not_cancel_owner():
+    from unittest.mock import AsyncMock
+    import time
+    async def scenario():
+        session=SimpleNamespace(call_tool=AsyncMock(return_value=SimpleNamespace(structured_content={'ok':True})))
+        lock=asyncio.Lock()
+        async with lock:
+            token=p._dispatch_deadline.set(time.monotonic()+.05)
+            try:
+                with pytest.raises(ValueError,match='before dispatch'):
+                    await p._serialized_worker_call(lock,session,'write',{})
+            finally:
+                p._dispatch_deadline.reset(token)
+            assert lock.locked()
+        session.call_tool.assert_not_awaited()
+        assert await p._serialized_worker_call(lock,session,'read',{})=={'ok':True}
+        assert not lock.locked()
+    asyncio.run(scenario())
+
+
+def test_remote_status_uses_cache_with_local_checkpoint_lock_held(monkeypatch):
+    import threading
+    acquired=threading.Event()
+    release=threading.Event()
+    def hold_checkpoint():
+        with b._lock:
+            acquired.set()
+            release.wait(3)
+    worker=threading.Thread(target=hold_checkpoint)
+    worker.start()
+    try:
+        assert acquired.wait(2)
+        monkeypatch.setattr(b,'learning_batch_status',Mock(side_effect=AssertionError('unexpected live read')))
+        assert p.parallel_learning_status('b')['status']=='awaiting_review'
+        assert p.parallel_learning_status()['account_count']==2
+        assert worker.is_alive()
+    finally:
+        release.set()
+        worker.join()
+
+
+@pytest.mark.parametrize('flag',['pending_review','submit_attempted','unknown_submission'])
+def test_terminal_worker_with_unresolved_write_cannot_restart(flag):
+    p._sessions.pop('b')
+    p._states['b']={'status':'blocked','worker_terminal':True,flag:True}
+    with pytest.raises(ValueError,match='before recovery'):
+        p.retry_parallel_account('b')
+    p._loop.call_soon_threadsafe.assert_not_called()
+
+
+def test_summary_keeps_supervisor_diagnostics_and_does_not_write_older_state(monkeypatch):
+    snapshot={'updated_at':'same','status':'running','accounts':[{'account_id':'a'}]}
+    monkeypatch.setattr(b,'_snapshot',snapshot)
+    p._states['a']={**snapshot,'consecutive_poll_timeouts':2,'dispatcher_alive':True}
+    assert p.parallel_learning_status('a')['dispatcher_alive']
+    assert p.parallel_learning_status()['accounts'][0]['consecutive_poll_timeouts']==2
+    monkeypatch.setattr(b,'_snapshot',{**snapshot,'updated_at':'next','status':'completed'})
+    assert p.parallel_learning_status('a')['status']=='completed'
+    assert p._states['a']['status']=='running'
+
+
+@pytest.mark.parametrize('failures',[1,2])
+def test_cached_status_timeout_retries_only_once(monkeypatch,failures):
+    from unittest.mock import AsyncMock
+    from mcp.shared.exceptions import MCPError
+    from mcp_types import REQUEST_TIMEOUT
+    timeout=MCPError(REQUEST_TIMEOUT,'fixture timeout')
+    session=SimpleNamespace(call_tool=AsyncMock(side_effect=[timeout]*failures+
+        [SimpleNamespace(structured_content={'running':True})]))
+    monkeypatch.setattr(p.asyncio,'sleep',AsyncMock())
+    if failures==1:
+        assert asyncio.run(p._read_cached_status(session,'browser_status',{}))=={'running':True}
+    else:
+        with pytest.raises(MCPError):
+            asyncio.run(p._read_cached_status(session,'browser_status',{}))
+    assert session.call_tool.await_count==2

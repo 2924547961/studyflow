@@ -30,11 +30,32 @@ def normalize_option_fields(review,answer):
         review['excluded_reasons']={l:c.get('evidence','') for l,c in raw.items() if isinstance(c,dict) and l not in answer}
 
 
-def normalize_reviews(questions,answers,reviews):
+def normalize_chapter_answers(questions, answers):
+    from .quiz import validate_answer_set
+    if len(questions) != len(answers):
+        raise ValueError('Answers must cover all observed chapter questions')
+    normalized = [answer.strip() for answer in answers]
+    objective = []
+    for index, (question, answer) in enumerate(zip(questions, normalized)):
+        if question['type_hint'] != 'short_answer':
+            objective.append((index, question['type_hint'], answer, question.get('required_selection_count')))
+        elif not answer or len(answer) > 4000 or any(ord(c) < 32 and c not in '\n\t\r' for c in answer):
+            raise ValueError(f'Question {index + 1} needs a nonempty plain-text reviewed answer')
+    if objective:
+        indices, types, choices, counts = map(list, zip(*objective))
+        for index, answer in zip(indices, validate_answer_set(types, choices, counts)):
+            normalized[index] = answer
+    return normalized
+
+
+def normalize_reviews(questions,answers,reviews,*,allow_short_answer=False):
     from .quiz import _validate_reviews,validate_answer_set,lookup_verified_answers
     if len(reviews)!=len(questions):raise ValueError('Reviews must match all observed questions')
-    normalized=validate_answer_set([q['type_hint'] for q in questions],answers,
-                                  [q.get('required_selection_count') for q in questions])
+    if allow_short_answer:
+        normalized=normalize_chapter_answers(questions,answers)
+    else:
+        normalized=validate_answer_set([q['type_hint'] for q in questions],answers,
+                                      [q.get('required_selection_count') for q in questions])
     result=copy.deepcopy(reviews)
     cached=lookup_verified_answers(questions)['answers']
     for q,answer,review,confirmed in zip(questions,normalized,result,cached):

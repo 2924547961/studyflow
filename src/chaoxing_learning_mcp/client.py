@@ -244,9 +244,19 @@ class AccountSession:
 
     def inspect_page(self, url: str) -> dict[str, Any]:
         from .course_inventory import inspect_directory
-        response = self.get(url)
-        source = _response_text(response)
-        directory = inspect_directory(self, response, source)
+        try:
+            response = self.get(url)
+            source = _response_text(response)
+            directory = inspect_directory(self, response, source)
+        except PlatformVerificationRequired:
+            return {
+                "account_id": self.account_id,
+                "tasks": [],
+                "directory": {"status": "verification_required", "directory_progress": None, "chapters": []},
+                "deadlines": [],
+                "error_code": "VERIFICATION_REQUIRED",
+                "user_action_required": True,
+            }
         return {
             "account_id": self.account_id,
             "url": response.url,

@@ -30,8 +30,14 @@ def match_course(requested, enrolled):
     if isinstance(requested,str):requested={'name':requested}
     if not isinstance(requested,dict) or not requested.get('name'):
         raise ValueError('Each course requires its requested name')
-    matches=[c for c in enrolled if normalized_name(c['name'])==normalized_name(requested['name'])
-             and (not requested.get('course_id') or c['course_id']==requested['course_id'])]
+    eligible = [course for course in enrolled
+                if not requested.get('course_id') or course['course_id'] == requested['course_id']]
+    name = normalized_name(requested['name'])
+    matches = [course for course in eligible if normalized_name(course['name']) == name]
+    if not matches:
+        # The enrolled-course page may append the pinned badge to its displayed title.
+        matches = [course for course in eligible
+                   if normalized_name(re.sub(r'\s+置顶\s*$', '', course['name'])) == name]
     if len(matches)!=1:
         raise ValueError('Course missing or ambiguous: '+requested['name'])
     return dict(matches[0])
@@ -42,6 +48,9 @@ class DeferredTasksRemaining(ValueError):
 
 
 def next_incomplete(inventory, excluded_chapters=()):
+    if inventory.get('error_code') == 'VERIFICATION_REQUIRED':
+        from .client import PlatformVerificationRequired
+        raise PlatformVerificationRequired('Platform verification required for course inventory')
     progress=inventory.get('directory',{}).get('directory_progress')
     if not progress or progress.get('total',0)<=0:
         raise ValueError('No authoritative course progress')
@@ -109,6 +118,9 @@ def learning_batch_status(media_only: bool = False) -> dict:
             'watch_status':watch.get('status'),'watch_enabled':watch.get('enabled'),
             'sample_source':watch.get('sample_source'),'media_progress':copy.deepcopy(watch.get('media_progress',{}))}}
     with _lock:result=copy.deepcopy(_snapshot)
+    from . import course_direct as direct
+    result['submit_attempted'] = bool(direct._state.get('submit_attempted'))
+    result['pending_review'] = bool(direct.course_extension._pending)
     result['dispatcher_alive']=bool(_thread and _thread.is_alive())
     result['dispatcher_state']=_state.get('status')
     if not result.get('current') and _state.get('current'):
@@ -191,7 +203,7 @@ def start_learning_batch(accounts:list[dict], state_path:str='', rate:float=1.25
     """
     global _plan,_path,_thread,_rate
     from . import course_tasks as tasks,course_direct as direct
-    if rate not in (1,1.25):raise ValueError('Rate must be 1 or 1.25')
+    if rate not in (1,1.25,2):raise ValueError('Rate must be 1, 1.25 or 2')
     with _lock:
         if _state['status'] not in ('idle','stopped','completed'):
             raise ValueError('A batch already exists; resume it instead of duplicating')
@@ -277,7 +289,6 @@ def resume_learning_batch(restart_idle_dispatcher:bool=False) -> dict:
             _thread=threading.Thread(target=_loop,name='studyflow-account-queue',daemon=True)
             _thread.start()
     _wake.set();_save()
-    if restart_idle_dispatcher:_step()
     return learning_batch_status()
 
 
@@ -285,15 +296,17 @@ def set_learning_batch_rate(rate:float=1.25) -> dict:
     """Set this account's current/future rate; return actual readback, never silent fallback."""
     global _rate
     from . import course_direct as d
-    if rate not in (1,1.25):raise ValueError('Rate must be 1 or 1.25')
+    if rate not in (1,1.25,2):raise ValueError('Rate must be 1, 1.25 or 2')
     _rate=rate;_state['requested_rate']=rate
     watch=d._state.get('video_watch',{})
     if watch.get('enabled') and watch.get('status') in ('playing','armed'):
         result=d.control_owned_video(action='play',rate=rate,bring_to_front=False)
         actual=result.get('sample',{}).get('playback_rate')
         _state['actual_rate']=actual
-        if actual!=rate:_attention('blocked','REQUESTED_PLAYBACK_RATE_NOT_APPLIED')
-        _save();return {'requested_rate':rate,'actual_rate':actual,'applied':actual==rate,'result':result}
+        effective = result.get('effective_rate', rate)
+        applied = effective is not None and actual == effective
+        if not applied:_attention('blocked','REQUESTED_PLAYBACK_RATE_NOT_APPLIED')
+        _save();return {'requested_rate':rate,'actual_rate':actual,'applied':applied,'result':result}
     _save();return {'requested_rate':rate,'applied_to_future_videos':True,'current_task_unchanged':True}
 
 
@@ -482,6 +495,49 @@ def _adopt_completed_video(d, current):
     return True
 
 
+def _finish_directory_course(account_id,course,public_course):
+    public_course.update(status='completed',completion_evidence='independent_platform_directory')
+    for entry in _state.get('deferred_tasks',[]):
+        if entry['account_id']==account_id and entry['course_id']==course['course_id']:
+            entry.update(status='completed',completion_evidence='independent_platform_directory')
+    _state.pop('deferred_revisit',None)
+    _state['course_index']+=1;_state.pop('current',None);_save()
+
+def _refresh_activity_completion():
+    from . import course_direct as d, course_tasks
+    if (_state.get('status') != 'awaiting_review'
+            or _state.get('attention') != 'Non-video or ambiguous task card'
+            or time.monotonic() < _state.get('activity_probe_due', 0)):
+        return
+    with d._operation_lock:
+        if (_state.get('status') != 'awaiting_review'
+                or _state.get('attention') != 'Non-video or ambiguous task card'
+                or d._state.get('submit_attempted') or d.course_extension._pending):
+            return
+        _state['activity_probe_due'] = time.monotonic() + 60
+        ai, ci = _state['account_index'], _state['course_index']
+        account = _plan[ai]
+        course = account['courses'][ci]
+        aid = account['account_id']
+        current = _state.get('current') or {}
+        if current.get('account_id') != aid or current.get('course_id') != course['course_id']:
+            return
+        try:
+            inventory = course_tasks.inspect_course(aid, course['url'])
+            completed = next_incomplete(inventory) is None
+        except Exception:
+            return
+        if completed and _state.get('status') == 'awaiting_review':
+            public_course = _state['accounts'][ai]['courses'][ci]
+            _progress(inventory, public_course)
+            _state.update(status='running', review_required=False, attention_owner='script',
+                          user_action_required=False)
+            _state.pop('attention', None)
+            _state.pop('activity_probe_due', None)
+            _finish_directory_course(aid, course, public_course)
+            _wake.set()
+
+
 def _step_impl():
     from . import course_direct as d,course_tasks as tasks
     from .hourly_reports import reporter, begin
@@ -568,12 +624,8 @@ def _step_impl():
         _state['deferred_revisit']=str(next_incomplete(inventory)['task_id'])
         _state.pop('current',None);_save();return
     if task is None:
-        public_course.update(status='completed',completion_evidence='independent_platform_directory')
-        for entry in _state.get('deferred_tasks',[]):
-            if entry['account_id']==account_id and entry['course_id']==course['course_id']:
-                entry.update(status='completed',completion_evidence='independent_platform_directory')
-        _state.pop('deferred_revisit',None)
-        _state['course_index']+=1;_state.pop('current',None);_save();return
+        _finish_directory_course(account_id,course,public_course)
+        return
     chapter_id=task['task_id']
     page=d._require_page() if d._state.get('page') is not None else None
     actual=d._run_readonly(lambda:page.url) if page else ''
@@ -656,7 +708,7 @@ def _step_impl():
         action=result.get('next_action','Inspect remaining task cards')
         _attention('awaiting_review',{'observe_video_question':'video_question',
                    'observe_chapter_quiz':'chapter_quiz'}.get(action,action));return
-    if result['sample'].get('playback_rate')!=_rate:
+    if result['sample'].get('playback_rate') != result.get('effective_rate', _rate):
         _attention('blocked','REQUESTED_PLAYBACK_RATE_NOT_APPLIED');return
     if not result['sample'].get('paused') and not result['sample'].get('ended'):
         begin(account_id)
@@ -721,7 +773,9 @@ def _handle_failure(exc):
                   error_tool=frames[-1].name if frames else None,
                   phase='course_dispatch')
     text=str(exc)
-    if text.startswith(('Face verification required','QR verification requires')):
+    from .client import PlatformVerificationRequired
+    if isinstance(exc, PlatformVerificationRequired) or text.startswith(('Face verification required','QR verification requires')):
+        _state['verification_source'] = 'course_inventory' if isinstance(exc, PlatformVerificationRequired) else 'player'
         _state['error_code']='VERIFICATION_REQUIRED'
         _attention('awaiting_verification','Current account verification')
     else:
@@ -815,11 +869,19 @@ def _loop():
                     _state.update(attention_owner='script',user_action_required=False)
                     _save()
             elif _state['status']=='awaiting_verification':
-                from . import course_direct as d
-                if d._state.get('video_watch',{}).get('status') not in ('awaiting_verification','blocked'):
+                from . import course_direct as d, course_tasks
+                if _state.get('verification_source') == 'course_inventory':
+                    account = course_tasks._accounts.get(_plan[_state['account_index']]['account_id'])
+                    cleared = account is not None and not account.verification_required
+                else:
+                    cleared = d._state.get('video_watch',{}).get('status') not in ('awaiting_verification','blocked')
+                if cleared:
+                    _state.pop('verification_source', None)
                     clear(_state)
                     _state.update(status='running',attention_owner='script',user_action_required=False)
                     _save()
+            elif _state['status']=='awaiting_review' and _state.get('attention')=='Non-video or ambiguous task card':
+                _refresh_activity_completion()
             elif _state['status']=='awaiting_review' and _state.get('attention')=='video_question':
                 _resume_stale_video_attention()
             elif (_state['status']=='blocked' and _state.get('attention')=='Playback needs inspection'

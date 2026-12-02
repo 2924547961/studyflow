@@ -50,6 +50,55 @@ def test_overall_full_score_alone_is_insufficient():
     assert not parse_course_grading('<div>本次成绩100分 满分:100</div>')['grading_complete']
 
 
+def test_short_answer_uses_only_the_observed_native_editor(monkeypatch):
+    from chaoxing_learning_mcp import course_extension as extension
+    from chaoxing_learning_mcp.review_schema import normalize_chapter_answers
+
+    monkeypatch.setattr(extension, '_binding', {})
+    monkeypatch.setattr(extension, '_observations', {})
+    html = '''
+        <div>题量: 1</div>
+        <div class="singleQuesId" data="99">
+          <div class="Zy_TItle"><span class="fontLabel">【简答题】请作答</span></div>
+          <iframe id="ueditor_0"></iframe>
+          <textarea id="answer99"></textarea>
+        </div>
+    '''
+    url = 'https://mooc1.chaoxing.com/mooc-ans/work/doHomeWorkNew'
+    observed = extension.attach_course_browser('tab', 'owner', url, html)
+    question = observed['questions'][0]
+    assert question['type_hint'] == 'short_answer'
+    assert question['editor_id'] == 'ueditor_0'
+    assert question['ready_for_review']
+    assert normalize_chapter_answers([question], ['附有依据的回答。']) == ['附有依据的回答。']
+    with pytest.raises(ValueError, match='nonempty'):
+        normalize_chapter_answers([question], [' '])
+    different = extension.observe_course_browser('tab', 'owner', url, html.replace('answer99', 'answer98'))
+    assert not different['questions'][0]['ready_for_review']
+
+
+def test_pending_short_answer_receipt_requires_exact_submitted_text(monkeypatch):
+    from chaoxing_learning_mcp import course_extension as extension
+    from chaoxing_learning_mcp.submission_readback import _mixed_receipt_failure
+
+    monkeypatch.setattr(extension, '_binding', {})
+    html = '''
+        <div class="singleQuesId" data="99">
+          <div class="Zy_TItle"><span class="fontLabel">【简答题】请作答</span></div>
+          <div class="myAnswerBx"><div class="myAnswer">我的答案：</div></div>
+          <div class="myAllAnswerBx">附有依据的回答。&nbsp;</div>
+        </div>
+    '''
+    url = 'https://mooc1.chaoxing.com/mooc-ans/work/doHomeWorkNew?courseid=1&classid=2&knowledgeid=3&workid=4'
+    pending = {'released':True, 'answers':['附有依据的回答。'], 'observation':{
+        'identity':{'courseid':['1'],'classid':['2'],'knowledgeid':['3'],'workid':['4']},
+        'questions':[{'question_id':'99','question':'【简答题】请作答','type_hint':'short_answer'}],
+    }}
+    assert _mixed_receipt_failure(extension, pending, 'tab', 'owner', url, html) is None
+    assert _mixed_receipt_failure(extension, pending, 'tab', 'owner', url, html.replace('附有依据','缺少依据')) == 'MIXED_RECEIPT_ANSWER_CHANGED_1'
+    assert _mixed_receipt_failure(extension, pending, 'tab', 'owner', url.replace('workid=4','workid=5'), html) == 'MIXED_RECEIPT_IDENTITY_CHANGED'
+
+
 def test_grading_url_aliases_require_same_full_quiz_identity():
     a={'courseid':['1'],'clazzid':['2'],'chapterid':['3'],'workid':['4']}
     b={'courseid':['1'],'classid':['2'],'knowledgeid':['3'],'workid':['4']}

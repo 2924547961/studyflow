@@ -17,6 +17,7 @@ onto one dedicated worker thread.
 from __future__ import annotations
 
 import queue
+from concurrent.futures import Future
 import importlib
 from . import review_schema
 # This pure helper has no runtime state; explicit direct-adapter reloads update it too.
@@ -104,10 +105,18 @@ def _run(fn: Any, *args: Any, **kwargs: Any) -> Any:
         return fn(*args, **kwargs)
     _ensure_worker()
     done: "queue.Queue[Any]" = queue.Queue(maxsize=1)
-    _jobs.put((fn, args, kwargs, done))
+    admission = Future()
+
+    def execute_if_waiting():
+        if admission.set_running_or_notify_cancel():
+            return fn(*args, **kwargs)
+
+    _jobs.put((execute_if_waiting, (), {}, done))
     try:
         ok, value = done.get(timeout=WORKER_TIMEOUT)
     except queue.Empty:
+        if admission.cancel():
+            raise TimeoutError("Browser queue wait expired before execution") from None
         _worker_failed = True
         error=RuntimeError("Browser worker timed out; outcome unknown, no automatic replay")
         error.studyflow_fault_id=uuid4().hex
@@ -343,6 +352,11 @@ def configure_course_browser(mode: Literal['headless','minimized'] = 'headless')
     Reuse the current process-owned browser for every account. A mode change before
     login closes the old browser FIRST, never opens a second concurrent instance.
     """
+    return _configure_course_browser(mode, launch=True)
+
+
+@_serialized
+def _configure_course_browser(mode: str, *, launch: bool) -> dict[str, Any]:
     if mode not in ('headless','minimized'):raise ValueError('Unsupported browser mode')
     if _state.get('browser') is not None and bool(_state.get('headless'))==(mode=='headless'):
         _state['preferred_browser_mode']=mode
@@ -351,6 +365,8 @@ def configure_course_browser(mode: Literal['headless','minimized'] = 'headless')
         raise ValueError('Choose mode before login; active learning/verification state retained')
     _state['preferred_browser_mode']=mode
     if _state.get('browser') is not None:stop_course_browser()
+    if not launch:
+        return {"browser_mode": mode, "browser_launches": 0}
     return start_course_browser(browser_mode=mode)
 
 
@@ -506,6 +522,17 @@ def _frame_content() -> tuple[str, str]:
     raise ValueError("no chapter quiz iframe bound; run open_chapter_quiz")
 
 
+def _short_answer_editor(frame, block_index: int, editor_id: str):
+    if not re.fullmatch(r'ueditor_\d+', editor_id):
+        raise ValueError('Missing observed short-answer editor')
+    block = frame.locator('div.singleQuesId[data]').nth(block_index)
+    return block.frame_locator('#' + editor_id).locator('body[contenteditable="true"]')
+
+
+def _short_answer_text(editor) -> str:
+    return editor.inner_text(timeout=6000).strip(' \t\r\n\xa0\u200b\u3000\ufeff')
+
+
 @_serialized
 def observe_chapter_quiz() -> dict[str, Any]:
     """Read the quiz iframe DOM in-process and parse it with the existing parser."""
@@ -519,6 +546,19 @@ def observe_chapter_quiz() -> dict[str, Any]:
         result = course_extension.attach_course_browser(tab_id, _BROWSER_ID, url, html)
     else:
         result = course_extension.observe_course_browser(tab_id, _BROWSER_ID, url, html)
+    if any(q['type_hint'] == 'short_answer' for q in result['questions']):
+        def assess_editors():
+            frame = next(f for f in page.frames if f.url == url)
+            for i, question in enumerate(result['questions']):
+                if question['type_hint'] != 'short_answer':
+                    continue
+                editor = _short_answer_editor(frame, i, question['editor_id'])
+                if editor.count() == 1 and editor.is_visible():
+                    value = _short_answer_text(editor)
+                    question['editor_text_length'] = len(value)
+                    question['editor_text_sha256'] = hashlib.sha256(value.encode()).hexdigest()
+
+        _run(assess_editors)
     result["transport"] = "single_process_direct"
     result["log_tail"] = _log_tail(5)
     return result
@@ -633,6 +673,20 @@ def submit_chapter_quiz(plan_id: str, observation_id: str) -> dict[str, Any]:
 
         for index in range(count):
             block = blocks.nth(index)
+            question = fresh['questions'][index]
+            if question['type_hint'] == 'short_answer':
+                editor = _short_answer_editor(frame, index, question.get('editor_id', ''))
+                if editor.count() != 1 or not editor.is_visible():
+                    raise ValueError('Expected one visible short-answer editor')
+                previous = _short_answer_text(editor)
+                if previous and previous != answers[index]:
+                    raise ValueError('Existing short-answer draft differs; preserve it before submitting')
+                if not previous:
+                    editor.fill(answers[index], timeout=8000)
+                    editor.blur(timeout=5000)
+                if _short_answer_text(editor) != answers[index]:
+                    raise ValueError('Short-answer text did not register; aborted before submit')
+                continue
             rows = block.locator(".Zy_ulTop li, .Zy_ulBottom li")
             present = {_row_letter(row) for row in rows.all()}
             if not set(answers[index]).issubset(present):
@@ -685,7 +739,8 @@ def submit_chapter_quiz(plan_id: str, observation_id: str) -> dict[str, Any]:
         if not clicked_once:
             raise ValueError("submit click did not register; outcome unknown, no retry")
         _log("submit_click", "ok", elapsed_ms=int((time.monotonic() - started) * 1000),
-             questions=count, answers=["".join(a) for a in answers])
+             questions=count, answers=[a if q['type_hint'] != 'short_answer' else '[text]'
+                                       for q, a in zip(fresh['questions'], answers)])
         # The platform shows one confirmation dialog after the submit click;
         # acknowledging it completes the same single submission (never a retry).
         frame.wait_for_timeout(1500)
@@ -1059,6 +1114,100 @@ def select_course_card(selector: str) -> dict[str, Any]:
     return inspect_owned_page()
 
 
+@_serialized
+def open_owned_course_activity(activity: Literal['reading', 'replay'],
+                               action: Literal['open', 'inspect', 'play'] = 'open',
+                               allow_normal_speed: bool = False) -> dict[str, Any]:
+    """Open an observed activity or control its existing replay through native UI."""
+    if _state.get('submit_attempted') or course_extension._pending:
+        raise ValueError('Pending review/submission blocks course activity navigation')
+    if action not in ('open', 'inspect', 'play') or action == 'play' and activity != 'replay':
+        raise ValueError('Only an existing replay can be played')
+    page = _require_page()
+    if activity == 'reading':
+        frame_path = '/mooc-ans/coursedata/readjobv2/show'
+        marker = '去阅读'
+    elif activity == 'replay':
+        frame_path = '/ananas/modules/live/index.html'
+        marker = '可回放'
+    else:
+        raise ValueError('Expected reading or replay')
+
+    def open_activity():
+        from playwright.sync_api import TimeoutError as PlaywrightTimeout
+        _check_gates(page)
+        frames = [frame for frame in page.frames if urlparse(frame.url).path == frame_path
+                  and (urlparse(frame.url).hostname or '').endswith('.chaoxing.com')]
+        if len(frames) != 1:
+            raise ValueError('Expected exactly one current course activity frame')
+        frame = frames[0]
+        if activity == 'reading':
+            control = frame.get_by_text(marker, exact=True)
+        else:
+            control = frame.locator('a:visible').filter(has_text=marker)
+        attempts = _state.setdefault('course_activity_attempts', {})
+        key = (_state.get('account_id'), page.url, activity)
+        if key in attempts:
+            destination = attempts[key]
+        else:
+            if action != 'open':
+                raise ValueError('Open the current course activity first')
+            if control.count() != 1 or not control.is_visible():
+                raise ValueError('Course activity control is missing or ambiguous')
+            clicked = False
+            attempts[key] = None
+            try:
+                with page.expect_popup(timeout=6500) as popup:
+                    control.click(timeout=5000)
+                    clicked = True
+                destination = popup.value
+                attempts[key] = destination
+            except PlaywrightTimeout:
+                if not clicked:
+                    raise
+                destination = None
+        if destination is not None and destination.is_closed():
+            return {'activity': activity, 'status': 'opened_page_closed', 'task_completion_verified': False}
+        view = destination or frame
+        try:
+            view.wait_for_load_state('domcontentloaded', timeout=8000)
+        except PlaywrightTimeout:
+            pass
+        parsed = urlparse(view.url)
+        if parsed.scheme not in ('http', 'https'):
+            return {'activity': activity, 'status': 'opening', 'task_completion_verified': False}
+        if activity == 'replay' and view.locator('video').count() == 1:
+            _check_gates(view)
+            if action == 'play':
+                rate = _offered_playback_rate(view, (2, 1.25))
+                sample = _watch_sample(view)
+                control = view.locator('button.vjs-play-control:visible')
+                if rate is None and allow_normal_speed and sample.get('playback_rate') == 1:
+                    rate = 1
+                if rate is None:
+                    if sample.get('paused') is False and control.count() == 1:
+                        control.click(timeout=6000)
+                    return {'activity': activity, 'status': 'requested_rate_unavailable',
+                            'speed_options': view.locator('.vjs-playback-rate .vjs-menu-item').all_text_contents(),
+                            'sample': _watch_sample(view), 'task_completion_verified': False}
+                if sample.get('paused') is True:
+                    if control.count() != 1:
+                        raise ValueError('Expected one visible native replay control')
+                    control.click(timeout=6000)
+            sample = _watch_sample(view)
+        else:
+            sample = None
+        return {'activity': activity, 'status': 'opened', 'host': parsed.hostname,
+                'path': parsed.path, 'popup': destination is not None,
+                'text': view.locator('body').inner_text(timeout=5000)[:10000],
+                'video_count': view.locator('video').count(), 'sample': sample,
+                'speed_options': view.locator('.vjs-playback-rate .vjs-menu-item').all_text_contents()
+                if sample is not None else [],
+                'task_completion_verified': False}
+
+    return _run(open_activity)
+
+
 def _acknowledge_course_notice(page) -> bool:
     """Acknowledge only the platform's ordinary course-arrangement notice."""
     if _state.get('submit_attempted') or course_extension._pending:
@@ -1226,8 +1375,8 @@ def control_owned_video(action: str = "inspect", bring_to_front: bool = False,
                         rate: float = 1.25, minimize: bool = True,
                         allow_completed_replay: bool = False) -> dict[str, Any]:
     """Inspect media; play initializes muted UI, applies inspected 1.25 adapter, minimizes and watches locally. Never seek. Use rate=1 for normal speed."""
-    if action == "play" and rate not in (1.0, 1.25):
-        raise ValueError("Automatic playback supports 1 or 1.25 only")
+    if action == "play" and rate not in (1.0, 1.25, 2.0):
+        raise ValueError("Automatic playback supports 1, 1.25 or 2")
     if action not in ("inspect", "play", "pause"):
         raise ValueError("action must be inspect, play or pause")
     page = _require_page()
@@ -1265,7 +1414,8 @@ def control_owned_video(action: str = "inspect", bring_to_front: bool = False,
                 raise ValueError('Visible video question requires review; use observe_video_question')
             if bring_to_front and not _state.get('headless', True):
                 page.bring_to_front()
-            if before['playback_rate'] not in (1, _state.get('requested_playback_rate', 1)):
+            permitted = (1, 1.25, 2) if rate == 2 else (1, _state.get('requested_playback_rate', 1))
+            if before['playback_rate'] not in permitted:
                 raise ValueError("Playback rate differs from the user-requested speed")
             # The first-use note tooltip overlays the volume button. Dismiss its
             # observed acknowledgement normally; never force through overlays.
@@ -1323,9 +1473,13 @@ def control_owned_video(action: str = "inspect", bring_to_front: bool = False,
         completed=selected_completed()
         if completed:return completed
         _state['requested_playback_rate'] = rate
-        # The supported 1.25 path is the inspected player adapter, not its empty menu.
-        if rate not in (1.0, 1.25):
-            raise ValueError('Automatic playback supports 1 or 1.25 only')
+        effective_rate = rate
+        if rate == 2:
+            effective_rate = _run(lambda: _offered_playback_rate(selected_frame, (2, 1.25)))
+            result['effective_rate'] = effective_rate
+        # Retain compatibility for explicitly requested legacy 1.25 playback.
+        if rate not in (1.0, 1.25, 2.0):
+            raise ValueError('Automatic playback supports 1, 1.25 or 2')
         if rate == 1.25 and result['sample']['playback_rate'] != rate:
             try:
                 result['rate_result'] = apply_owned_rate_debug_test.__wrapped__(rate)
@@ -1338,7 +1492,7 @@ def control_owned_video(action: str = "inspect", bring_to_front: bool = False,
         completed=selected_completed()
         if completed:return completed
         result['sample'] = _run(lambda: _watch_sample(selected_frame))
-        if result['sample']['playback_rate']!=rate:
+        if result['sample']['playback_rate'] != effective_rate:
             paused=control_owned_video.__wrapped__('pause')
             result.update(status='rate_not_applied',requested_rate=rate,sample=paused['sample'],
                           error_code='REQUESTED_PLAYBACK_RATE_NOT_APPLIED',automatic_fallback=False)
@@ -2468,15 +2622,16 @@ def load_batch_implementation(refresh: bool = False, completion_replay_policy:di
         importlib.reload(review_schema)
         old_batch_tools=[t.__name__ for m in (batch_runner,parallel_runner) for t in m.TOOLS]
         batch_keys=('_lock','_wake','_thread','_state','_snapshot','_plan','_path','_rate')
-        parallel_keys=('_lock','_loop','_thread','_sessions','_states','_mode','_active','_local_account',
+        parallel_keys=('_lock','_rate_update_lock','_dispatch_deadline','_loop','_thread','_sessions','_states','_mode','_active','_local_account',
                        '_records','_folder','_rate','_review_attempted','_retries',
-                       '_supervisor_tasks','_supervisor_wake')
+                       '_supervisor_tasks','_supervisor_wake','_pending_workspace_starts')
         for module,keys in ((batch_runner,batch_keys),(parallel_runner,parallel_keys)):
             saved={key:getattr(module,key) for key in keys if hasattr(module,key)}
             importlib.reload(module);module.__dict__.update(saved)
         for name in old_batch_tools:
             if tool_enabled(name):server.remove_tool(name)
         batch_runner._clear_verified_attention()
+        batch_runner._refresh_activity_completion()
     accounts=course_tasks._accounts
     old_names=[t.__name__ for t in course_tasks.TOOLS]
     importlib.reload(course_tasks);course_tasks._accounts=accounts
@@ -2693,7 +2848,7 @@ def validate_reviewed_chapter_quiz(observation_id: str, answers: list[str], revi
     observed=course_extension._observations.get(observation_id)
     if not observed:return {'ready':False,'reason':'Fresh full-quiz observation required','platform_write':False}
     normalize_reviews=review_schema.normalize_reviews
-    try:normalize_reviews(observed['questions'],answers,reviews)
+    try:normalize_reviews(observed['questions'],answers,reviews,allow_short_answer=True)
     except (ValueError,TypeError,KeyError) as exc:
         return {'ready':False,'reason':str(exc)[:300],'platform_write':False}
     return {'ready':True,'platform_write':False}
@@ -2708,7 +2863,7 @@ def submit_reviewed_chapter_quiz(observation_id: str, answers: list[str], review
     from .review_schema import normalize_reviews
     observed=course_extension._observations.get(observation_id)
     if not observed:raise ValueError('Fresh full-quiz observation required')
-    normalized,canonical=normalize_reviews(observed['questions'],answers,reviews)
+    normalized,canonical=normalize_reviews(observed['questions'],answers,reviews,allow_short_answer=True)
     plan=course_extension.prepare_course_quiz(observation_id,normalized,canonical)
     plan_id=plan['plan_id']
     time.sleep(max(0,course_extension._pending['not_before']-time.monotonic())+.05)
@@ -2834,17 +2989,28 @@ def refresh_desktop_implementation():
                 if tool.__name__ in registered:server.remove_tool(tool.__name__)
                 server.add_tool(tool)
         else:
-            # Upgrade admission only. Reloading this module would discard live
+            # Upgrade admission and future workers. Reloading would discard live
             # sessions/loop/locks. Preserve function objects held by MCP tools.
             import ast
             from pathlib import Path
-            names=('start_account_workspace','retry_parallel_account')
+            from contextvars import ContextVar
+            namespace = parallel_runner.__dict__
+            namespace.setdefault('_dispatch_deadline', ContextVar('studyflow_dispatch_deadline', default=None))
+            namespace.setdefault('_rate_update_lock', threading.Lock())
+            namespace.setdefault('_pending_workspace_starts', [])
+            names=('_read_cached_status','_cached_status_call','_serialized_worker_call','_local','_remote','_run_all','start_account_workspace',
+                   'start_parallel_learning_batches','add_parallel_learning_accounts','parallel_account_tool',
+                   'parallel_learning_status','set_parallel_playback_rate','retry_parallel_account')
             tree=ast.parse(Path(parallel_runner.__file__).read_text(encoding='utf-8'))
-            nodes=[n for n in tree.body if isinstance(n,ast.FunctionDef) and n.name in names]
-            namespace=dict(parallel_runner.__dict__)
-            exec(compile(ast.Module(body=nodes,type_ignores=[]),parallel_runner.__file__,'exec'),namespace)
+            nodes=[n for n in tree.body if isinstance(n,(ast.FunctionDef,ast.AsyncFunctionDef)) and n.name in names]
+            updates = {}
+            exec(compile(ast.Module(body=nodes,type_ignores=[]),parallel_runner.__file__,'exec'),namespace,updates)
             for name in names:
-                original=getattr(parallel_runner,name);updated=namespace[name]
+                updated=updates[name]
+                original=namespace.get(name)
+                if original is None:
+                    namespace[name]=updated
+                    continue
                 original.__code__=updated.__code__
                 original.__defaults__=updated.__defaults__
                 original.__kwdefaults__=updated.__kwdefaults__
@@ -3025,7 +3191,7 @@ def send_owned_exam_result_notice():
 
 TOOLS = (start_owned_exam_capture,owned_exam_capture_status,stop_owned_exam_capture,read_owned_exam_observation,start_desktop_console,inspect_owned_video_delivery,read_owned_video_captions,submit_reviewed_chapter_quiz, runtime_health, verify_runtime_resilience, claim_current_account, load_batch_implementation, refresh_notification_implementation, configure_course_browser, owned_window_status, activate_learning_account, monitor_owned_video, apply_owned_rate_debug_test, inspect_owned_rate_sources, set_owned_video_rate, minimize_owned_window, use_window_viewport, start_course_browser, goto_course_page, find_chapter_links, open_chapter_quiz,
          desktop_accounts, desktop_account_tool, start_owned_exam_finish, owned_exam_finish_status, stop_owned_exam_finish, owned_exam_review_inventory, read_owned_exam_grading, send_owned_exam_result_notice, recover_owned_exam_worker, stage_owned_exam_reviews, run_owned_exam_queue, return_owned_exam_question, preview_owned_exam_questions, inspect_owned_exam_navigation, verify_owned_exam_saved_answer, refresh_owned_exam_adapter, read_owned_exam_question, save_owned_exam_answer, restore_owned_window, observe_chapter_quiz, submit_chapter_quiz, browser_status, stop_course_browser,
-           browser_run_log, inspect_owned_page, select_course_card, open_course_chapter, control_owned_video,read_owned_browser_view,open_account_browser,return_account_to_background,
+           browser_run_log, inspect_owned_page, select_course_card, open_owned_course_activity, open_course_chapter, control_owned_video,read_owned_browser_view,open_account_browser,return_account_to_background,
          read_chapter_quiz_grading, observe_video_question, answer_video_question, continue_rejected_video_question, switch_owned_video_line, refresh_desktop_implementation, configure_desktop_preferences, desktop_console_status, desktop_report_state, validate_reviewed_chapter_quiz)
 
 

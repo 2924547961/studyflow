@@ -197,7 +197,7 @@ def setup_learning_accounts(accounts: list[dict[str,Any]], sender_email: str = '
     from . import smtp_notifications
     if not accounts:raise ValueError('At least one learning account required')
     if execution_mode not in ('parallel','sequential'):raise ValueError('Invalid execution mode')
-    if rate not in (1,1.25):raise ValueError('Rate must be 1 or 1.25')
+    if rate not in (1,1.25,2):raise ValueError('Rate must be 1, 1.25 or 2')
     course_lists=[record.get('courses') for record in accounts]
     if any(c is not None for c in course_lists) and not all(isinstance(c,list) and c for c in course_lists):
         raise ValueError('Supply a nonempty course list for every account, or omit all lists')
@@ -222,7 +222,9 @@ def setup_learning_accounts(accounts: list[dict[str,Any]], sender_email: str = '
                 'existing_accounts_unchanged':True,'tasks_completed':False}
     if browser_mode:
         from . import course_direct
-        course_direct.configure_course_browser(browser_mode)
+        # Setup already authenticates the selected account over HTTP. Start
+        # its browser directly, without navigating an anonymous login page.
+        course_direct._configure_course_browser(browser_mode, launch=False)
     imported=import_accounts(accounts)
     if imported.get('ok') is False:return imported
     if sender_email or smtp_auth_code:smtp_notifications.configure_smtp_sender(sender_email,smtp_auth_code)

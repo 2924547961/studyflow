@@ -118,3 +118,15 @@ def test_exam_entry_starts_only_selected_workspace_and_idle_status_does_not_star
     assert g.desktop_account_tool('a','open_course_exam',{'course_name':'chosen'})['error_code']=='LOGIN_REJECTED'
     assert start.call_count==1
 
+
+def test_score_page_routes_to_selected_remote_worker(monkeypatch):
+    from unittest.mock import Mock
+    monkeypatch.setattr(tasks, '_accounts', {'b': SimpleNamespace()})
+    monkeypatch.setattr(p, '_sessions', {'b': object()})
+    route = Mock(return_value={'platform_write': False})
+    monkeypatch.setattr(p, 'parallel_account_tool', route)
+    args = {'course_url': 'https://mooc1.chaoxing.com/example'}
+    assert g.desktop_account_tool('b', 'inspect_course_score_page', args) == {'platform_write': False}
+    route.assert_called_once_with('b', 'inspect_course_score_page', {**args, 'account_id': 'b'})
+    with pytest.raises(ValueError, match='ACCOUNT_ID_MISMATCH'):
+        g.desktop_account_tool('b', 'inspect_course_score_page', {**args, 'account_id': 'a'})

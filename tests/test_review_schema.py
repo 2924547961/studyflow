@@ -77,7 +77,7 @@ def test_convenience_submits_once_and_reads_separately(monkeypatch):
     q,r=sample()
     monkeypatch.setattr(d.course_extension,'_observations',{'old':{'questions':[q]}})
     monkeypatch.setattr(d.course_extension,'_pending',{'not_before':0})
-    monkeypatch.setattr(review_schema,'normalize_reviews',lambda q,a,r:(a,r))
+    monkeypatch.setattr(review_schema,'normalize_reviews',lambda q,a,r,*,allow_short_answer:(a,r))
     prepare=Mock(return_value={'plan_id':'p'})
     monkeypatch.setattr(d.course_extension,'prepare_course_quiz',prepare)
     monkeypatch.setattr(d.course_extension,'release_course_quiz',Mock(return_value={'save_ready':True}))

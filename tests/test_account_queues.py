@@ -26,6 +26,7 @@ def test_read_worker_recovery_preserves_unknown_writes(pending,stage,available,a
     assert result['ok'] is accepted
     assert owner._worker_failed is (not accepted)
     if accepted:
+        assert result['original_page_closed'] is (not available)
         assert result['operation_replayed'] is False
         assert owner._state['page'] is page
 
@@ -704,3 +705,96 @@ def test_end_of_queue_revisits_deferred_course_without_completion():
     b._step()
     assert b._state['course_index']==0
     assert b._state['accounts'][0]['status']=='running'
+
+
+def test_queued_timeout_withdraws_only_waiting_operation(monkeypatch):
+    import queue
+    jobs = queue.Queue()
+    monkeypatch.setattr(d, '_jobs', jobs)
+    monkeypatch.setattr(d, '_ensure_worker', lambda: None)
+    monkeypatch.setattr(d, '_worker_failed', False)
+    monkeypatch.setattr(d, 'WORKER_TIMEOUT', 0)
+    action = Mock()
+    with pytest.raises(TimeoutError, match='before execution'):
+        d._run(action)
+    jobs.put(None)
+    d._worker_loop()
+    action.assert_not_called()
+    assert not d._worker_failed
+
+
+def test_started_timeout_retains_unknown_outcome(monkeypatch):
+    import queue
+    import threading
+    running = threading.Event()
+    release = threading.Event()
+    jobs = queue.Queue()
+    action = Mock(side_effect=lambda: (running.set(), release.wait(3)))
+    class StartedQueue(queue.Queue):
+        def put(self, job, *args, **kwargs):
+            jobs.put(job)
+            assert running.wait(2)
+        def get(self):
+            return jobs.get()
+        def task_done(self):
+            jobs.task_done()
+    monkeypatch.setattr(d, '_jobs', StartedQueue())
+    monkeypatch.setattr(d, '_worker_failed', False)
+    monkeypatch.setattr(d, '_state', {})
+    monkeypatch.setattr(d, 'WORKER_TIMEOUT', 0)
+    worker = threading.Thread(target=d._worker_loop, daemon=True)
+    monkeypatch.setattr(d, '_worker', worker)
+    worker.start()
+    try:
+        with pytest.raises(RuntimeError, match='outcome unknown'):
+            d._run(action)
+        assert d._worker_failed
+    finally:
+        release.set()
+        jobs.put(None)
+        worker.join(3)
+    action.assert_called_once()
+
+
+@pytest.mark.parametrize('remaining,pending,expected', [(0,False,True),(1,False,False),(0,True,False)])
+def test_activity_completion_requires_directory_and_clear_submission(monkeypatch,remaining,pending,expected):
+    course = {'course_id':'course','url':'fixture'}
+    public = {'status':'running'}
+    state = {'status':'awaiting_review','attention':'Non-video or ambiguous task card',
+             'account_index':0,'course_index':0,'accounts':[{'courses':[public]}],
+             'current':{'account_id':'a','course_id':'course'}}
+    monkeypatch.setattr(b,'_state',state)
+    monkeypatch.setattr(b,'_plan',[{'account_id':'a','courses':[course]}])
+    monkeypatch.setattr(b,'_save',Mock())
+    monkeypatch.setattr(b,'_wake',Mock())
+    monkeypatch.setattr(d,'_state',{'submit_attempted':pending})
+    monkeypatch.setattr(d.course_extension,'_pending',None)
+    directory={'directory_progress':{'completed':1-remaining,'total':1,'remaining':remaining}}
+    read=Mock(return_value={'directory':directory,'tasks':[{'task_id':'1','remaining_tasks':remaining,
+                       'status':'incomplete' if remaining else 'complete'}]})
+    monkeypatch.setattr(tasks,'inspect_course',read)
+    b._refresh_activity_completion()
+    assert (state['course_index']==1) is expected
+    assert (public['status']=='completed') is expected
+    assert read.call_count == int(not pending)
+
+
+@pytest.mark.parametrize('latched',[True,False])
+def test_inventory_verification_does_not_resume_from_player_state(monkeypatch,latched):
+    state={'status':'awaiting_verification','verification_source':'course_inventory',
+           'error_code':'VERIFICATION_REQUIRED','account_index':0}
+    monkeypatch.setattr(b,'_state',state)
+    monkeypatch.setattr(b,'_plan',[{'account_id':'fixture'}])
+    monkeypatch.setattr(tasks,'_accounts',{'fixture':SimpleNamespace(verification_required=latched)})
+    monkeypatch.setattr(d,'_state',{'video_watch':{}})
+    monkeypatch.setattr(b,'_save',Mock())
+    seen=[]
+    wake=Mock()
+    def finish_iteration(delay):
+        seen.append(state['status'])
+        state['status']='stopped'
+    wake.wait.side_effect=finish_iteration
+    monkeypatch.setattr(b,'_wake',wake)
+    b._loop()
+    assert seen==['awaiting_verification' if latched else 'running']
+    assert ('error_code' in state) is latched

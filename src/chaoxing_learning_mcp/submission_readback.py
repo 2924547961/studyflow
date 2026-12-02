@@ -1,5 +1,7 @@
-"""Recover only an idle timed-out submission by exact, read-only grading."""
+"""Recover an idle chapter submission by exact, read-only platform evidence."""
 import queue
+import re
+from urllib.parse import parse_qs, urlparse
 
 
 def _read_probe_result(d,record,timeout):
@@ -21,6 +23,40 @@ def _pre_submit_aborted(d, pending):
     writes=[x for x in d._LOG if x.get('stage') in ('submit_click','submit_confirm','grading_wait')]
     return bool(pending.get('released') is True and writes and
                 writes[-1].get('stage')=='submit_click' and writes[-1].get('outcome')=='aborted')
+
+def _mixed_receipt_failure(e, pending, tab_id, browser_id, url, html):
+    """Match an awaiting-grading receipt without treating it as a score."""
+    expected = pending['observation']
+    questions = expected['questions']
+    if not pending.get('released') or not any(q['type_hint'] == 'short_answer' for q in questions):
+        return 'MIXED_PLAN_NOT_RELEASED'
+    params = {key.lower(): values for key, values in parse_qs(urlparse(url).query).items()}
+    if e.canonical_quiz_identity(params) != e.canonical_quiz_identity(expected['identity']):
+        return 'MIXED_RECEIPT_IDENTITY_CHANGED'
+    soup = e._check(tab_id, browser_id, url, html)
+    e.decode_observed_font(soup)
+    blocks = soup.select('div.singleQuesId[data]')
+    if len(blocks) != len(questions):
+        return 'MIXED_RECEIPT_QUESTION_COUNT_CHANGED'
+    compact = lambda value: re.sub(r'[\s\u200b\ufeff]+', '', value)
+    for index, (block, question, reviewed) in enumerate(zip(blocks, questions, pending['answers'], strict=True), 1):
+        title = block.select_one('.Zy_TItle .fontLabel')
+        answer = block.select_one('.myAnswer .answerCon')
+        if answer is None and question['type_hint']=='short_answer':
+            answers=block.select('.myAnswerBx + .myAllAnswerBx')
+            answer=answers[0] if len(answers)==1 else None
+        if str(block['data']) != question['question_id'] or title is None:
+            return f'MIXED_RECEIPT_QUESTION_ID_CHANGED_{index}'
+        if compact(title.get_text(' ', strip=True)) != compact(question['question']):
+            return f'MIXED_RECEIPT_QUESTION_TEXT_CHANGED_{index}'
+        if answer is None:
+            return f'MIXED_RECEIPT_ANSWER_MISSING_{index}'
+        selected = compact(answer.get_text(' ', strip=True))
+        if question['type_hint'] == 'true_false':
+            selected = {'对':'A', '正确':'A', '错':'B', '错误':'B'}.get(selected, selected)
+        if selected != compact(reviewed):
+            return f'MIXED_RECEIPT_ANSWER_CHANGED_{index}'
+    return None
 
 def recover_chapter_submission_readback(account_id:str):
     from . import course_direct as d,course_extension as e
@@ -65,10 +101,23 @@ def recover_chapter_submission_readback(account_id:str):
             frames=[f for f in page.frames if not f.is_detached() and
                     (f.url==d._state.get('frame') or any(h in f.url for h in d.QUIZ_FRAME_HINTS))]
             if len(frames)!=1:raise ValueError('GRADING_FRAME_AMBIGUOUS')
-            html,url=frames[0].content(),frames[0].url
+            frame=frames[0]
+            html,url=frame.content(),frame.url
+            tab_id='direct:'+account_id
+            if not d._worker_failed and any(q['type_hint']=='short_answer' for q in pending['observation']['questions']):
+                receipt=[node for node in frame.get_by_text('待批阅', exact=True).all() if node.is_visible()]
+                edit=[node for node in frame.get_by_text('修改答案', exact=True).all() if node.is_visible()]
+                if len(receipt)==1 and len(edit)==1:
+                    failure=_mixed_receipt_failure(e,pending,tab_id,d._BROWSER_ID,url,html)
+                    if failure:
+                        return {'recovered':False,'reason':failure,'submission_replayed':False}
+                    e._pending=None
+                    d._state['submit_attempted']=False
+                    return {'recovered':True,'submission_accepted':True,'grading_pending':True,
+                            'submission_replayed':False,'browser_restarted':False}
             # confirm_course_quiz checks the released plan, account/browser binding,
             # complete quiz identity, question IDs and actual per-question grades.
-            result=e.confirm_course_quiz(plan_id,'direct:'+account_id,d._BROWSER_ID,url,html)
+            result=e.confirm_course_quiz(plan_id,tab_id,d._BROWSER_ID,url,html)
             if not result.get('grading_complete'):return {'recovered':False,'reason':'GRADING_PENDING','submission_replayed':False}
             d._state['submit_attempted']=False
             d._worker_failed=False

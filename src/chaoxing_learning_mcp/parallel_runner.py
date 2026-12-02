@@ -13,9 +13,12 @@ import sys
 import threading
 import time
 import traceback
+from contextvars import ContextVar
 from pathlib import Path
 
 _lock=threading.RLock()
+_rate_update_lock=threading.Lock()
+_dispatch_deadline = ContextVar('studyflow_dispatch_deadline', default=None)
 _loop=None
 _thread=None
 _sessions={}
@@ -28,6 +31,7 @@ _folder=None
 _rate=1.25
 _review_attempted=set()
 _retries={}
+_pending_workspace_starts=[]
 _supervisor_tasks=set()
 _supervisor_wake=None
 
@@ -97,14 +101,22 @@ def _unpack(result,tool_name=''):
 
 def parallel_learning_status(account_id:str='', detail:bool=False) -> dict:
     """Cached account-specific status or compact all-account summary, never browser polling."""
-    if _local_account in _states:
-        from . import batch_runner,course_direct
-        if course_direct._state.get('account_id')==_local_account:
-            live=batch_runner.learning_batch_status()
-            if any(a.get('account_id')==_local_account for a in live.get('accounts',[])):
-                _store(_local_account,live)
     with _lock:
-        values=copy.deepcopy(_states)
+        if account_id:
+            values = {account_id:copy.deepcopy(_states[account_id])} if account_id in _states else {}
+        else:
+            values = copy.deepcopy(_states)
+    if _local_account in values:
+        from . import batch_runner,course_direct
+        cached = values[_local_account]
+        if course_direct._state.get('account_id') == _local_account and batch_runner._lock.acquire(blocking=False):
+            try:
+                snapshot = batch_runner._snapshot
+                if (snapshot.get('updated_at') != cached.get('updated_at') and
+                        any(a.get('account_id') == _local_account for a in snapshot.get('accounts', []))):
+                    values[_local_account] = copy.deepcopy(snapshot)
+            finally:
+                batch_runner._lock.release()
     if account_id:
         if account_id not in values:return {'account_id':account_id,'registered':False,'error_code':'ACCOUNT_NOT_REGISTERED','next_action':'add_parallel_learning_accounts'}
         return values[account_id]
@@ -115,15 +127,15 @@ def parallel_learning_status(account_id:str='', detail:bool=False) -> dict:
               'error_code':value.get('error_code'),'error_tool':value.get('error_tool'),
               'phase':value.get('phase'),'diagnostics':value.get('diagnostics'),
               'worker_terminal':value.get('worker_terminal',False),
+              'consecutive_poll_timeouts':value.get('consecutive_poll_timeouts',0),
               'attention_owner':value.get('attention_owner'),
               'user_action_required':value.get('user_action_required',False)}
         from . import course_direct as direct
         item['browser_mode'] = ('headless' if direct._state.get('headless') else 'minimized') if key == _local_account else value.get('browser_mode',_mode)
         if detail:item['details']=value
         accounts.append(item)
-    supervisor_available=bool(_active or (_loop is not None and _loop.is_running()))
-    return {'execution':'parallel_account_processes','browser_mode':_mode,'requested_rate':_rate,
-            'supervisor_available':supervisor_available,'account_count':len(accounts),
+    return {'execution':'parallel_account_processes','browser_mode':_mode,'requested_rate':_rate,'account_count':len(accounts),
+            'supervisor_available':bool(_active or (_loop is not None and _loop.is_running())),
             'fixed_account_limit':None,'model_api_calls':0,'accounts':accounts,
             'completed':bool(accounts) and all(a['status']=='completed' for a in accounts)}
 
@@ -140,7 +152,7 @@ def start_parallel_learning_batches(accounts:list[dict], browser_mode:str='headl
     global _active,_thread,_mode,_local_account,_records,_folder,_rate
     from . import course_tasks as tasks,course_direct as direct,batch_runner
     if browser_mode not in ('headless','minimized'):raise ValueError('Invalid browser mode')
-    if rate not in (1,1.25):raise ValueError('Rate must be 1 or 1.25')
+    if rate not in (1,1.25,2):raise ValueError('Rate must be 1, 1.25 or 2')
     if not accounts:raise ValueError('At least one account required')
     seen=set();users=set()
     for record in accounts:
@@ -158,8 +170,9 @@ def start_parallel_learning_batches(accounts:list[dict], browser_mode:str='headl
             names.append(batch_runner.normalized_name(name))
         if len(names)!=len(set(names)):raise ValueError('Duplicate course in account queue')
     with _lock:
-        if _active or (_loop is not None and _loop.is_running()):
-            return add_parallel_learning_accounts(accounts,browser_mode,rate,state_dir)
+        reuse = _active or (_loop is not None and _loop.is_running())
+    if reuse:
+        return add_parallel_learning_accounts(accounts,browser_mode,rate,state_dir)
     active=direct._state.get('account_id')
     # Browser mode applies to newly launched workers. An existing owned browser
     # keeps its actual mode and generation, even when the new workers are headless.
@@ -176,11 +189,10 @@ def start_parallel_learning_batches(accounts:list[dict], browser_mode:str='headl
         _rate=rate
         _states.clear()
         _states.update({r['account_id']:{'status':'starting'} for r in accounts})
-    folder=Path(state_dir) if state_dir else Path.cwd()/'outputs'/'studyflow-batches'
-    _records={r['account_id']:copy.deepcopy(r) for r in accounts};_folder=folder;_rate=rate
-    _thread=threading.Thread(target=lambda:asyncio.run(_run_all(copy.deepcopy(accounts),folder,rate)),
-                             name='studyflow-parallel-accounts',daemon=True)
-    _thread.start()
+        folder = _folder
+        _thread=threading.Thread(target=lambda:asyncio.run(_run_all(copy.deepcopy(accounts),folder,rate)),
+                                 name='studyflow-parallel-accounts',daemon=True)
+        _thread.start()
     return parallel_learning_status()
 
 
@@ -192,18 +204,50 @@ async def _local(record,path,rate):
     from . import batch_runner
     aid=record['account_id']
     try:
-        batch_runner.start_learning_batch([record],str(path),rate)
+        await asyncio.to_thread(batch_runner.start_learning_batch, [record], str(path), rate)
+        failures = 0
         while True:
-            state=batch_runner.learning_batch_status();_store(aid,state)
+            try:
+                state = await asyncio.to_thread(batch_runner.learning_batch_status)
+            except OSError:
+                failures += 1
+                with _lock:
+                    _states.setdefault(aid, {})['consecutive_poll_timeouts'] = failures
+                await asyncio.sleep(min(30, 5 * failures))
+                continue
+            failures = 0
+            _store(aid, state)
             if state['status'] in ('completed','stopped'):return
             await asyncio.sleep(5)
     except Exception as exc:
         _store(aid,{'status':'blocked','error_type':type(exc).__name__})
 
 
+async def _serialized_worker_call(lock, session, name, args):
+    deadline = _dispatch_deadline.get()
+    if deadline is None:
+        await lock.acquire()
+    else:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise ValueError('Account queue wait expired before dispatch')
+        try:
+            await asyncio.wait_for(lock.acquire(), remaining)
+        except TimeoutError:
+            raise ValueError('Account queue wait expired before dispatch') from None
+    try:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise ValueError('Account queue wait expired before dispatch')
+        return _unpack(await session.call_tool(name,args,read_timeout_seconds=120),name)
+    finally:
+        lock.release()
+
+
 async def _remote(record,path,rate):
     from mcp import ClientSession
     from mcp.client.stdio import StdioServerParameters,stdio_client
+    from mcp.shared.exceptions import MCPError
+    from mcp_types import REQUEST_TIMEOUT
     from . import course_tasks as tasks,smtp_notifications as mail
     aid=record['account_id'];account=tasks._accounts[aid]
     phase='initializing'
@@ -224,10 +268,11 @@ async def _remote(record,path,rate):
                     async def call(name,args):
                         nonlocal last_tool
                         last_tool=name
+                        if name == 'browser_status':
+                            return await _read_cached_status(session,name,args)
                         if name in ('learning_batch_status','smtp_notification_status') or name=='owned_exam_finish_status' and not args.get('refresh'):
                             return _unpack(await session.call_tool(name,args,read_timeout_seconds=15),name)
-                        async with async_lock:
-                            return _unpack(await session.call_tool(name,args,read_timeout_seconds=120),name)
+                        return await _serialized_worker_call(async_lock,session,name,args)
                     with _lock:_sessions[aid]=call
                     phase='setup'
                     cfg=mail._resolved_config(aid)
@@ -239,7 +284,21 @@ async def _remote(record,path,rate):
                     if cfg:
                         fields['notify_email']=cfg['recipient']
                         setup.update(sender_email=cfg['sender'],smtp_auth_code=cfg['secret'])
-                    result=await call('setup_learning_accounts',setup)
+                    try:
+                        result=await call('setup_learning_accounts',setup)
+                    except WorkerToolError as exc:
+                        if exc.code != 'WORKER_TOOL_FAILED':
+                            raise
+                        # SDK error text may omit the originating failure. Read
+                        # the child's cached status before its transport closes.
+                        try:
+                            browser_status=_unpack(await session.call_tool(
+                                'browser_status',{},read_timeout_seconds=5))
+                        except Exception:
+                            raise exc from None
+                        if browser_status.get('worker_failed') and not browser_status.get('running'):
+                            raise WorkerToolError('BROWSER_WORKER_STARTUP_TIMEOUT') from None
+                        raise
                     login=result.get('first_login',{})
                     first=(login.get('results') or [{}])[0]
                     if not first.get('logged_in'):
@@ -254,8 +313,23 @@ async def _remote(record,path,rate):
                     phase='polling'
                     interval=mail.notification_interval_seconds(aid)
                     if interval!=3600:await call('configure_notification_interval',{'account_id':aid,'minutes':interval//60})
+                    poll_timeouts=0
                     while True:
-                        state=await call('learning_batch_status',{})
+                        # A worker can process tools serially. Do not put a
+                        # short-lived supervisor poll behind an active review
+                        # or browser action and tear down its transport.
+                        try:
+                            async with async_lock:
+                                state=await call('learning_batch_status',{})
+                        except MCPError as exc:
+                            if exc.code!=REQUEST_TIMEOUT:
+                                raise
+                            poll_timeouts+=1
+                            with _lock:
+                                _states.setdefault(aid, {})['consecutive_poll_timeouts'] = poll_timeouts
+                            await asyncio.sleep(min(30, 5 * poll_timeouts))
+                            continue
+                        poll_timeouts=0
                         if state.get('status')=='idle':
                             state={**state,'status':'ready','accounts':[{'account_id':aid,'status':'ready','courses':[]}]}
                         _store(aid,state)
@@ -281,9 +355,11 @@ async def _remote(record,path,rate):
                 tool=error_tool(child)
                 if tool:return tool
             return last_tool
-        _store(aid,{'status':'blocked','error_type':type(exc).__name__,'error_code':error_code(exc),
-                    'phase':phase,'error_tool':error_tool(exc),'diagnostics':diagnostics(exc),
-                    'attention':'Worker connection/startup failed; do not recreate or replay blindly'})
+        with _lock:
+            # Preserve the last task and any unresolved write across transport loss.
+            _states.setdefault(aid, {}).update(status='blocked',error_type=type(exc).__name__,
+                error_code=error_code(exc),phase=phase,error_tool=error_tool(exc),diagnostics=diagnostics(exc),
+                attention='Worker connection/startup failed; do not recreate or replay blindly')
     finally:
         with _lock:
             _sessions.pop(aid,None)
@@ -321,6 +397,8 @@ def start_account_workspace(account_id:str,browser_mode:str='minimized') -> dict
         _records[account_id]=record;_states[account_id]={'status':'starting'};_active=True
         if _loop is not None and _loop.is_running():
             _loop.call_soon_threadsafe(_schedule_account,record,_folder,_rate)
+        elif _thread is not None and _thread.is_alive():
+            _pending_workspace_starts.append(record)
         else:
             _thread=threading.Thread(target=lambda:asyncio.run(_run_all([record],_folder or Path.cwd()/'outputs'/'studyflow-batches',_rate)),daemon=True)
             _thread.start()
@@ -337,7 +415,7 @@ def add_parallel_learning_accounts(accounts:list[dict], browser_mode:str='headle
     global _active
     from . import course_tasks as tasks
     if not accounts: raise ValueError('At least one account required')
-    if browser_mode not in ('headless','minimized') or rate not in (1,1.25):
+    if browser_mode not in ('headless','minimized') or rate not in (1,1.25,2):
         raise ValueError('Invalid browser mode or rate')
     results=[];new=[];seen=set();users=set()
     with _lock:
@@ -364,10 +442,14 @@ def add_parallel_learning_accounts(accounts:list[dict], browser_mode:str='headle
             if len(set(names))!=len(names): raise ValueError('Duplicate course in account queue')
             if aid in _records:
                 if _records[aid].get('_browser_only') and aid in _sessions:
-                    if _records[aid].get('_queue_starting'):
-                        results.append(dict(account_id=aid,status='reused'))
+                    pending = _records[aid].get('_queue_starting')
+                    if pending:
+                        if isinstance(pending, dict) and _queue_covered(r, pending):
+                            results.append(dict(account_id=aid,status='reused'))
+                        else:
+                            results.append(dict(account_id=aid,status='conflict',error_code='EXISTING_QUEUE_CONFLICT'))
                         continue
-                    _records[aid]['_queue_starting']=True
+                    _records[aid]['_queue_starting']=copy.deepcopy(r)
                     async def begin_queue(record=copy.deepcopy(r)):
                         try:
                             result=await _sessions[record['account_id']]('start_learning_batch',{'accounts':[record],'rate':rate})
@@ -428,13 +510,30 @@ def _schedule_account(record,folder,rate):
 
 async def _run_all(records,folder,rate):
     global _loop,_active,_supervisor_wake
-    _loop=asyncio.get_running_loop();_supervisor_wake=asyncio.Event()
-    for record in records: _schedule_account(record,folder,rate)
+    with _lock:
+        _loop=asyncio.get_running_loop()
+        _supervisor_wake=asyncio.Event()
+        initial_records = [*records, *_pending_workspace_starts]
+        _pending_workspace_starts.clear()
+    for record in initial_records: _schedule_account(record,folder,rate)
     # Stay available for later admissions/recovery even if initial workers finish.
     while True:
         _supervisor_wake.clear()
         with _lock: _active=bool(_supervisor_tasks)
         await _supervisor_wake.wait()
+
+
+async def _read_cached_status(session,name,args):
+    from mcp.shared.exceptions import MCPError
+    from mcp_types import REQUEST_TIMEOUT
+    try:
+        result = await session.call_tool(name,args,read_timeout_seconds=15)
+    except MCPError as exc:
+        if exc.code != REQUEST_TIMEOUT:
+            raise
+        await asyncio.sleep(1)
+        result = await session.call_tool(name,args,read_timeout_seconds=15)
+    return _unpack(result,name)
 
 
 async def _cached_status_call(call,name,args):
@@ -443,7 +542,7 @@ async def _cached_status_call(call,name,args):
     try:session=inspect.getclosurevars(call).nonlocals.get('session')
     except TypeError:session=None
     if session is not None:
-        return _unpack(await session.call_tool(name,args,read_timeout_seconds=15))
+        return await _read_cached_status(session,name,args)
     return await call(name,args)
 
 
@@ -474,7 +573,14 @@ def parallel_account_tool(account_id:str, tool_name:str, arguments:dict|None=Non
                 'ACCOUNT_NOT_REGISTERED' if account_id not in _records else 'WORKER_NOT_CONNECTED',
                 'next_action':'add_parallel_learning_accounts' if account_id not in _records else 'inspect_parallel_account_status'}
     cached=tool_name in ('browser_status','learning_batch_status','smtp_notification_status') or tool_name=='owned_exam_finish_status' and not arguments.get('refresh')
-    operation=_cached_status_call(call,tool_name,arguments) if cached else call(tool_name,arguments)
+    deadline = time.monotonic() + 125
+    async def dispatch():
+        token = _dispatch_deadline.set(deadline)
+        try:
+            return await call(tool_name,arguments)
+        finally:
+            _dispatch_deadline.reset(token)
+    operation=_cached_status_call(call,tool_name,arguments) if cached else dispatch()
     future=asyncio.run_coroutine_threadsafe(operation,_loop)
     # Timeout does not cancel/replay an in-flight account action.
     try:return future.result(timeout=125)
@@ -525,6 +631,8 @@ def retry_parallel_account(account_id:str, courses:list|None=None, browser_only:
             return {'ok':False,'account_id':account_id,'error_code':'ACCOUNT_NOT_REGISTERED',
                     'next_action':'add_parallel_learning_accounts','existing_accounts_unchanged':True}
         state=_states.get(account_id,{})
+        if any(state.get(flag) for flag in ('unknown_submission','submit_attempted','pending_review')):
+            raise ValueError('Resolve pending review or submission before recovery')
         finished=state.get('status')=='completed' and not state.get('unknown_submission') and not state.get('review_required') and bool(state.get('accounts')) and not state.get('current') and all(
             c.get('status')=='completed' and c.get('completion_evidence')=='independent_platform_directory'
             and c.get('progress',{}).get('remaining')==0
@@ -669,12 +777,21 @@ def _retire_graded_worker(account_id,identity,ids,grading,diagnostic):
 def set_parallel_playback_rate(rate:float=1.25) -> dict:
     """Apply the user's requested rate to each connected account, retaining separate results."""
     global _rate
-    if rate not in (1,1.25):raise ValueError('Rate must be 1 or 1.25')
-    _rate=rate
-    results=[]
-    for aid in list(_states):
-        try:results.append({'account_id':aid,**parallel_account_tool(aid,'set_learning_batch_rate',{'rate':rate})})
-        except Exception as exc:results.append({'account_id':aid,'requested_rate':rate,'error_type':type(exc).__name__})
+    if rate not in (1,1.25,2):raise ValueError('Rate must be 1, 1.25 or 2')
+    from concurrent.futures import ThreadPoolExecutor
+
+    def apply_rate(aid):
+        try:
+            return {'account_id':aid, **parallel_account_tool(aid,'set_learning_batch_rate',{'rate':rate})}
+        except Exception as exc:
+            return {'account_id':aid,'requested_rate':rate,'error_type':type(exc).__name__}
+
+    with _rate_update_lock:
+        with _lock:
+            _rate=rate
+            accounts=list(_states)
+        with ThreadPoolExecutor(thread_name_prefix='studyflow-rate') as pool:
+            results=list(pool.map(apply_rate, accounts))
     return {'requested_rate':rate,'results':results}
 
 

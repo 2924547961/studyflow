@@ -32,11 +32,11 @@ ROUTED = frozenset({'runtime_health','defer_current_learning_task','recover_curr
     'open_account_browser','open_course_exam','enter_selected_exam','return_account_to_background','close_account_workspace','configure_notification_interval',
     'learning_batch_status',
     'load_batch_implementation','start_learning_batch',
-    'observe_video_question','read_owned_video_captions','select_course_card',
+    'observe_video_question','read_owned_video_captions','select_course_card','open_owned_course_activity',
     'open_chapter_quiz','submit_reviewed_chapter_quiz','answer_video_question','continue_rejected_video_question',
     'read_chapter_quiz_grading','resume_learning_batch','stop_learning_batch','validate_reviewed_chapter_quiz',
     'smtp_notification_status','control_owned_video','minimize_owned_window',
-    'restore_owned_window','list_courses','bind_account_notification_email',
+    'restore_owned_window','list_courses','inspect_course','inspect_course_score_page','bind_account_notification_email',
     'preview_owned_exam_questions','return_owned_exam_question','owned_exam_review_inventory',
     'stage_owned_exam_reviews','run_owned_exam_queue','read_owned_exam_question',
     'start_owned_exam_finish','owned_exam_finish_status','stop_owned_exam_finish',
@@ -181,7 +181,7 @@ def desktop_account_tool(account_id: str, tool_name: str, arguments: dict | None
         return {'ok':False,'error_code':'ACCOUNT_STARTING','retry_after_seconds':2,
                 'account_id':account_id,'course':args.get('course_name'),
                 'course_queue_started':False,'startup':startup}
-    if tool_name in ('smtp_notification_status','bind_account_notification_email','configure_notification_interval'):
+    if tool_name in ('smtp_notification_status','bind_account_notification_email','configure_notification_interval','inspect_course','inspect_course_score_page'):
         args.setdefault('account_id',account_id)
     if tool_name=='list_courses':
         if args.get('account_ids') not in (None,[account_id]):raise ValueError('ACCOUNT_ID_MISMATCH')
@@ -192,6 +192,8 @@ def desktop_account_tool(account_id: str, tool_name: str, arguments: dict | None
             mail._notification_intervals[account_id]=result['notification_interval_minutes']*60
         return result
     if tool_name == 'list_courses': return tasks.list_courses([account_id])
+    if tool_name == 'inspect_course': return tasks.inspect_course(**args)
+    if tool_name == 'inspect_course_score_page': return tasks.inspect_course_score_page(**args)
     if tool_name == 'smtp_notification_status': return mail.smtp_notification_status(account_id)
     if tool_name == 'bind_account_notification_email':
         return mail.bind_account_notification_email(account_id, args['recipient_email'])

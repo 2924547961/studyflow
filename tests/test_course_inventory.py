@@ -43,3 +43,15 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(d['status'],'agreement_required');self.assertEqual(stub.calls,0)
 
 if __name__=='__main__':unittest.main()
+
+def test_course_inventory_reports_latched_verification_without_network():
+    from chaoxing_learning_mcp import batch_runner
+    account = AccountSession('fixture', 'fixture', 'fixture', logged_in=True, verification_required=True)
+    stub = ResponseSession(None)
+    account.session = stub
+    result = account.inspect_page('https://mooc1.chaoxing.com/')
+    assert result['error_code'] == 'VERIFICATION_REQUIRED'
+    assert result['directory']['directory_progress'] is None
+    assert stub.calls == 0
+    with unittest.TestCase().assertRaises(PlatformVerificationRequired):
+        batch_runner.next_incomplete(result)

@@ -13,7 +13,7 @@ from uuid import uuid4
 from bs4 import BeautifulSoup
 from .font_decode import decode_observed_font
 from .quiz import (_question_fingerprint, _selection_count_hint, _validate_reviews,
-                   _apply_platform_feedback, lookup_verified_answers, remember_verified_answers, validate_answer_set,
+                   _apply_platform_feedback, lookup_verified_answers, remember_verified_answers,
                    validate_study_url)
 
 _binding: dict[str, str] = {}
@@ -127,10 +127,18 @@ def observe_course_browser(tab_id: str, browser_id: str, page_url: str, html_sou
         item = {"number": index, "question_id": str(block.get("data", "")), "type_hint": kind,
                 "question": stem, "options": options, "needs_font_decode": encoded,
                 "required_selection_count": _selection_count_hint(stem) if kind == "multiple_choice" else 1}
+        if kind == 'unsupported' and prefix and prefix.group(1) == '简答题':
+            editors = block.select('iframe[id^="ueditor_"]')
+            backing_field = block.find('textarea', id='answer' + item['question_id'])
+            if len(editors) == 1 and backing_field and re.fullmatch(r'ueditor_\d+', editors[0]['id']):
+                kind = item['type_hint'] = 'short_answer'
+                item['editor_id'] = editors[0]['id']
+                item['required_selection_count'] = None
         item["fingerprint"] = _question_fingerprint(stem, options)
-        item["ready_for_review"] = bool(stem and len(options) >= 2 and not encoded and kind != "unsupported"
-                                          and len({o["letter"] for o in options}) == len(options)
-                                          and all(re.fullmatch(r"[A-Z]", o["letter"]) for o in options))
+        objective_options = (len(options) >= 2 and len({o["letter"] for o in options}) == len(options)
+                             and all(re.fullmatch(r"[A-Z]", o["letter"]) for o in options))
+        item["ready_for_review"] = bool(stem and not encoded and kind != 'unsupported'
+                                        and (kind == 'short_answer' or objective_options))
         questions.append(item)
     token = uuid4().hex
     count_nodes = soup.select('input[name="questionCount"], input[name="totalQuestionCount"], [data-question-count]')
@@ -206,10 +214,10 @@ def prepare_course_quiz(observation_id: str, answers: list[str], reviews: list[d
         raise ValueError('partial question batch; collect the full chapter quiz before preparing submission')
     if observed["graded"] or not questions or not all(q["ready_for_review"] for q in questions):
         raise ValueError("completed, encoded or incomplete quiz; skip instead of guessing")
-    normalized = validate_answer_set([q["type_hint"] for q in questions], answers,
-                                    [q["required_selection_count"] for q in questions])
+    from .review_schema import normalize_chapter_answers
+    normalized = normalize_chapter_answers(questions, answers)
     for q, answer in zip(questions, normalized):
-        if not set(answer) <= {o["letter"] for o in q["options"]}:
+        if q['type_hint'] != 'short_answer' and not set(answer) <= {o["letter"] for o in q["options"]}:
             raise ValueError("answer contains absent options")
     _validate_reviews(questions, normalized, reviews)
     plan_id = uuid4().hex
@@ -233,7 +241,11 @@ def release_course_quiz(plan_id: str, observation_id: str) -> dict[str, Any]:
     if time.monotonic() < _pending["not_before"]:
         return {"save_ready": False, "platform_write": False, "reason": "pre-submit interval not elapsed"}
     _validate_reviews(fresh["questions"], _pending["answers"], _pending["reviews"])
-    remember_verified_answers(fresh["questions"], _pending["answers"], "bound-tab model review", _pending["reviews"])
+    objective = [(q, a, r) for q, a, r in zip(fresh['questions'], _pending['answers'], _pending['reviews'])
+                 if q['type_hint'] != 'short_answer']
+    if objective:
+        questions, answers, reviews = map(list, zip(*objective))
+        remember_verified_answers(questions, answers, "bound-tab model review", reviews)
     _pending["released"] = True
     return {"save_ready": True, "platform_write": False, "automatic_retry": False,
             "controller_action": "recheck selected options then submit this chapter quiz once; read platform grading"}
@@ -307,10 +319,15 @@ def parse_course_grading(html_source: str, expected_questions=None, expected_ans
         earned = re.fullmatch(r'\s*(\d+(?:\.\d+)?)\s*分?\s*', score.get_text(' ', strip=True) if score else '')
         title = block.select_one('.Zy_TItle')
         limit = re.search(r'[（(]\s*(\d+(?:\.\d+)?)\s*分\s*[）)]', title.get_text(' ', strip=True) if title else '')
+        short = bool(expected_questions is not None and expected_questions[i].get('type_hint') == 'short_answer')
         answer = block.select_one('.myAnswer .answerCon')
+        if short and answer is None:
+            answers = block.select('.myAnswerBx + .myAllAnswerBx')
+            answer = answers[0] if len(answers) == 1 else None
         selected = compact(answer.get_text(' ', strip=True)) if answer else None
-        selected = {'对':'A','正确':'A','错':'B','错误':'B'}.get(selected, selected)
-        if expected_answers is not None and selected is not None and selected != ''.join(expected_answers[i]):
+        if not short:
+            selected = {'对':'A','正确':'A','错':'B','错误':'B'}.get(selected, selected)
+        if expected_answers is not None and (selected is not None or short) and selected != compact(expected_answers[i]):
             raise ValueError('Platform submitted answer differs from reviewed answer')
         if sum((right, wrong, partial)) != 1 or not earned:
             return {'grading_complete':False, 'reason':'incomplete per-question grading evidence', 'platform_write':False}
@@ -356,10 +373,15 @@ def confirm_course_quiz(plan_id: str, tab_id: str, browser_id: str, page_url: st
     expected = _pending["observation"]
     if canonical_quiz_identity(observed["identity"]) != canonical_quiz_identity(expected["identity"]):
         raise ValueError("grading question identity changed; outcome unknown, no retry")
+    decode_observed_font(soup)
     result = parse_course_grading(str(soup), expected['questions'], _pending['answers'])
     if not result['grading_complete']:
         return result
-    _apply_platform_feedback(expected["questions"], result['question_results'])
+    objective = [(q, r) for q, r in zip(expected['questions'], result['question_results'])
+                 if q['type_hint'] != 'short_answer']
+    if objective:
+        questions, outcomes = map(list, zip(*objective))
+        _apply_platform_feedback(questions, outcomes)
     _pending = None
     return result
 

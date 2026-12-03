@@ -10,21 +10,36 @@ def parse_directory(source):
     text = soup.get_text(" ", strip=True)
     match = re.search(r"已完成任务点\s*[:：]\s*(\d+)\s*/\s*(\d+)", text)
     chapters = []
+    chapter_counts = {"total": 0, "complete": 0, "incomplete": 0, "unknown": 0, "conflict": 0}
     for node in soup.select(".chapter_item[id]"):
         if not re.fullmatch(r"cur\d+", node["id"]):
             continue
         label = node.get_text(" ", strip=True)
         pending = re.search(r"(\d+)\s*个待完成任务点", label)
-        complete = bool(re.search(r"任务点(?:已全部完成|全部完成)|全部任务点已完成", label))
+        complete_text = re.search(r"任务点(?:已全部完成|全部完成)|全部任务点已完成", label)
+        completion_badge = node.select_one(".catalog_task .catalog_state.icon_yiwanc .bntHoverTips")
+        badge_confirmed = completion_badge is not None and completion_badge.get_text(strip=True) == "已完成"
+        complete_evidence = complete_text[0] if complete_text else "已完成" if badge_confirmed else None
         remaining = int(pending[1]) if pending else None
-        status = "conflict" if pending and complete else "incomplete" if remaining and remaining > 0 else "complete" if remaining == 0 or complete else "unknown"
+        if pending and complete_evidence:
+            status = "conflict"
+        elif remaining is not None and remaining > 0:
+            status = "incomplete"
+        elif remaining == 0 or complete_evidence:
+            status = "complete"
+        else:
+            status = "unknown"
+        chapter_counts["total"] += 1
+        chapter_counts[status] += 1
+        evidence = " / ".join(marker for marker in (pending[0] if pending else None, complete_evidence) if marker)
         chapters.append({"chapter_id": node["id"][3:], "title": node.get("title") or label,
                          "status": status, "remaining_tasks": remaining,
-                         "evidence": pending[0] if pending else "explicit completion text" if complete else None})
+                         "evidence": evidence or None})
     progress = {"completed": int(match[1]), "total": int(match[2]), "remaining": int(match[2])-int(match[1])} if match else None
     if progress and not 0 <= progress["completed"] <= progress["total"]:
         progress = None
-    return {"status": "observed" if progress or chapters else "unknown", "directory_progress": progress, "chapters": chapters}
+    return {"status": "observed" if progress or chapters else "unknown", "directory_progress": progress,
+            "chapters": chapters, "chapter_counts": chapter_counts}
 
 
 def inspect_directory(account, response, source):

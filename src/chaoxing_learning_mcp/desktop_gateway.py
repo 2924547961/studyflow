@@ -31,16 +31,17 @@ ROUTED = frozenset({'runtime_health','defer_current_learning_task','recover_curr
     'read_owned_browser_view','monitor_owned_video',
     'open_account_browser','open_course_exam','enter_selected_exam','return_account_to_background','close_account_workspace','configure_notification_interval',
     'learning_batch_status',
-    'load_batch_implementation','start_learning_batch',
+    'load_batch_implementation','start_learning_batch','set_learning_batch_rate',
     'observe_video_question','read_owned_video_captions','select_course_card','open_owned_course_activity',
     'open_chapter_quiz','submit_reviewed_chapter_quiz','answer_video_question','continue_rejected_video_question',
     'read_chapter_quiz_grading','resume_learning_batch','stop_learning_batch','validate_reviewed_chapter_quiz',
     'smtp_notification_status','control_owned_video','minimize_owned_window',
-    'restore_owned_window','list_courses','inspect_course','inspect_course_score_page','bind_account_notification_email',
+    'restore_owned_window','list_courses','inspect_course','inspect_course_score_page','inspect_course_homework',
+    'inspect_course_completion','bind_account_notification_email',
     'preview_owned_exam_questions','return_owned_exam_question','owned_exam_review_inventory',
     'stage_owned_exam_reviews','run_owned_exam_queue','read_owned_exam_question',
     'start_owned_exam_finish','owned_exam_finish_status','stop_owned_exam_finish',
-    'read_owned_exam_grading','send_owned_exam_result_notice'})
+    'read_owned_exam_grading','send_owned_exam_result_notice','recover_owned_exam_worker'})
 
 def validate_request(body):
     if not isinstance(body, dict) or body.get('tool') not in ALLOWED:
@@ -165,6 +166,23 @@ def desktop_account_tool(account_id: str, tool_name: str, arguments: dict | None
     if account_id not in tasks._accounts: raise ValueError('UNKNOWN_ACCOUNT')
     args = dict(arguments or {})
     if 'account_id' in args and args['account_id'] != account_id: raise ValueError('ACCOUNT_ID_MISMATCH')
+    if tool_name == 'list_courses' and args.get('cached_only') is True:
+        if account_id in p._sessions:
+            p.REVIEW_TOOLS.add('desktop_account_tool')
+            return p.parallel_account_tool(account_id, 'desktop_account_tool',
+                {'account_id': account_id, 'tool_name': tool_name, 'arguments': {'cached_only': True}})
+        from .course_completion_audit import cached_course_labels
+        return cached_course_labels(tasks._accounts[account_id])
+    if tool_name in ('inspect_course_homework', 'inspect_course_completion'):
+        if account_id in p._sessions:
+            p.REVIEW_TOOLS.add('desktop_account_tool')
+            return p.parallel_account_tool(account_id, 'desktop_account_tool',
+                {'account_id': account_id, 'tool_name': tool_name, 'arguments': args})
+        if tool_name == 'inspect_course_completion':
+            from .course_completion_audit import inspect_course_completion
+            return inspect_course_completion(tasks._accounts[account_id], args['course_url'], args.get('sections'))
+        from .homework import inspect_course_homework
+        return inspect_course_homework(account_id, args['course_url'])
     connected=account_id in p._sessions or p._local_account==account_id or d._state.get('account_id')==account_id
     if (tool_name in ('open_course_exam','open_account_browser') and account_id!=p._local_account
             and p._states.get(account_id,{}).get('status')=='starting'):
@@ -348,6 +366,12 @@ def _show_desktop(handler):
 
 
 def install_handler():
+    import importlib
+    from . import homework, exam_inventory, course_completion_audit
+    # The desktop refresher retains live account sessions. Refresh this stateless parser alongside the route.
+    importlib.reload(homework)
+    importlib.reload(exam_inventory)
+    importlib.reload(course_completion_audit)
     if _gateway:_gateway[0].RequestHandlerClass.do_POST=_handle_post
     from .studyflow import server
     if 'desktop_account_tool' in {t.name for t in server._tool_manager.list_tools()}:

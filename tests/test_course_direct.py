@@ -526,12 +526,19 @@ def test_headless_edge_and_silent_play_defaults():
 
 
 @pytest.mark.parametrize('native', [False, True])
-def test_rate_entry_always_uses_integrated_adapter_for_125(monkeypatch, native):
-    play = Mock(return_value={'sample':{'playback_rate':1.25},'rate_result':{'changed':True,'method':'inspected_player_adapter'}})
-    monkeypatch.setattr(direct, 'control_owned_video', SimpleNamespace(__wrapped__=play))
+def test_rate_entry_uses_visible_menu_without_starting_playback(monkeypatch, native):
+    page, frame = object(), object()
+    monkeypatch.setattr(direct, '_require_page', lambda:page)
+    monkeypatch.setattr(direct, '_check_gates', Mock())
+    monkeypatch.setattr(direct, '_ordered_video_frame', lambda _:frame)
+    monkeypatch.setattr(direct, '_run', lambda operation:operation())
+    monkeypatch.setattr(direct, '_state', {})
+    select = Mock(return_value={'actual_rate':1.25, 'applied':True, 'changed':True})
+    monkeypatch.setattr(direct, '_select_public_rate', select)
     result = direct.set_owned_video_rate(1.25, native_html5=native)
-    assert result['method'] == 'inspected_player_adapter'
-    play.assert_called_once_with('play', bring_to_front=False, rate=1.25)
+    assert result['actual_rate']==1.25 and result['applied']
+    assert direct._state['requested_playback_rate']==1.25
+    select.assert_called_once_with(frame, (1.25,), accept_current=True)
 
 
 def test_service_bootstrap_opens_login_without_credentials(monkeypatch):
@@ -779,3 +786,86 @@ def test_rejected_popup_explicit_fresh_reappearance(monkeypatch,selected,allowed
         result=direct.continue_rejected_video_question.__wrapped__('q',True,True)
         assert result['question_dismissed'] and not result['assessment_resubmitted']
         assert prior['correct'] is False and prior['continue_count']==2
+
+def test_caption_capture_persists_offline_for_only_the_observed_account_and_chapter(monkeypatch, tmp_path):
+    from chaoxing_learning_mcp import caption_cache
+
+    monkeypatch.setattr(caption_cache, '_ROOT', tmp_path)
+    state = {'account_id': 'first'}
+    monkeypatch.setattr(direct, '_state', state)
+    accounts = {'first': SimpleNamespace(username='fixture-private-login'),
+                'second': SimpleNamespace(username='other-fixture-login')}
+    monkeypatch.setattr(direct, '_accounts', accounts)
+    monkeypatch.setattr(direct, '_run', lambda fn: fn())
+    monkeypatch.setattr(direct, '_check_gates', Mock())
+    url = 'https://mooc1.chaoxing.com/mycourse/studentstudy?courseId=12&clazzid=34&chapterId=56&enc=SECRET#SECRET'
+    frame = Mock()
+    frame.is_detached.return_value = False
+    frame.locator.return_value.count.return_value = 1
+    frame.locator.return_value.inner_text.return_value = 'PRIVATE_PAGE_TEXT'
+    frame.locator.return_value.evaluate.return_value = {'tracks': [
+        {'label': '简体中文', 'kind': 'subtitles', 'src': 'SIGNED_TRACK_URL',
+         'cues': [{'start': 4.5, 'end': 7, 'text': '课程证据', 'key': 'SIGNED_CUE_KEY'}]},
+        {'kind': 'metadata', 'cues': [{'start': 0, 'end': 1, 'text': 'PLAYER_METADATA'}]}]}
+    page = SimpleNamespace(url=url, frames=[frame], is_closed=lambda: False)
+    monkeypatch.setattr(direct, '_require_page', lambda: page)
+    state.update(page=page, video_watch={'enabled':True, 'frame':frame, 'page_url':url,
+                                        'live_read_due':float('inf')})
+    write_started, allow_write, write_finished = (threading.Event() for _ in range(3))
+    original_write = caption_cache._write
+
+    def delayed_write(scope, record):
+        write_started.set()
+        try:
+            if allow_write.wait(5):
+                original_write(scope, record)
+        finally:
+            write_finished.set()
+
+    monkeypatch.setattr(caption_cache, '_write', delayed_write)
+    try:
+        direct._read_live_sample()
+        assert write_started.wait(5) and not write_finished.is_set()
+        assert state['video_watch']['caption_read_due'] == float('inf')
+    finally:
+        allow_write.set()
+    assert write_finished.wait(5)
+    frame.locator.return_value.evaluate.assert_called_once()
+
+    files = list(tmp_path.glob('*.json'))
+    assert len(files) == 1
+    content = files[0].read_text(encoding='utf-8')
+    for private in ('SECRET', 'PRIVATE_PAGE_TEXT', 'SIGNED_TRACK_URL', 'SIGNED_CUE_KEY',
+                    'PLAYER_METADATA', 'fixture-private-login'):
+        assert private not in content
+
+    state.pop('chapter_caption_cache')
+    browser_read = Mock(side_effect=AssertionError('Offline evidence must never access the page'))
+    monkeypatch.setattr(direct, '_require_page', browser_read)
+    monkeypatch.setattr(direct, '_run', browser_read)
+    quiz_url = ('https://mooc1.chaoxing.com/work/doHomeWorkNew?courseid=12&classid=34'
+                '&knowledgeid=56&workId=78&signature=SECRET')
+    observed = {'page_url': quiz_url, 'tab_id': 'direct:first', 'browser_id': 'direct'}
+    monkeypatch.setattr(course_extension, '_observations', {'quiz': observed})
+    result = direct.read_owned_video_captions(quiz_observation_id='quiz')
+    assert result['available'] and result['from_same_chapter_cache'] and not result['seek_performed']
+    assert result['source'] == 'https://mooc1.chaoxing.com/mycourse/studentstudy?courseId=12&clazzid=34&chapterId=56'
+    assert result['tracks'] == [{'label': '简体中文', 'kind': 'subtitles',
+                                 'cues': [{'start': 4.5, 'end': 7, 'text': '课程证据'}]}]
+
+    for altered_url in (quiz_url.replace('courseid=12', 'courseid=91'),
+                        quiz_url.replace('classid=34', 'classid=91'),
+                        quiz_url.replace('knowledgeid=56', 'knowledgeid=91'),
+                        quiz_url + '&chapterid=91'):
+        observed['page_url'] = altered_url
+        assert not direct.read_owned_video_captions(quiz_observation_id='quiz')['available']
+    observed['page_url'] = quiz_url
+    state['account_id'] = 'second'
+    assert not direct.read_owned_video_captions(quiz_observation_id='quiz')['available']
+    observed['tab_id'] = 'direct:second'
+    assert not direct.read_owned_video_captions(quiz_observation_id='quiz')['available']
+    state['account_id'] = 'first'
+    observed['tab_id'] = 'direct:first'
+    accounts['first'] = SimpleNamespace(username='replacement-login')
+    assert not direct.read_owned_video_captions(quiz_observation_id='quiz')['available']
+    browser_read.assert_not_called()

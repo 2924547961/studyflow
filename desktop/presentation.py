@@ -38,6 +38,34 @@ def running_account_count(rows):
     return sum(row.get('status') in ('running','awaiting_review') for row in rows)
 
 
+def recovery_feedback(row, job=None, *, recovering=False):
+    from chaoxing_learning_mcp.application_service import verification_required
+    if verification_required(row):
+        return '需要本人验证', '打开该账号的学习网页完成验证。', 'verify'
+    if row.get('user_action_required'):
+        return '需要本人处理', '查看当前账号的运行记录。', 'logs'
+    if row.get('status') not in ('blocked','awaiting_review','retrying'):
+        return None
+    job=job or {}
+    review=job.get('operation')=='review'
+    retry=job.get('automatic_retry') or {}
+    if retry.get('state')=='scheduled' and isinstance(retry.get('due_at'),(int,float)):
+        import math,time
+        remaining=max(0,math.ceil(retry['due_at']-time.time()))
+        return '等待自动重试', f"{remaining} 秒后检查 · 第 {retry['attempts']+1}/{retry['limit']} 次", 'logs'
+    if retry.get('state')=='exhausted':
+        return '恢复待处理', '自动核验次数已用尽，已保留当前任务。', 'logs'
+    if recovering or (job.get('operation')=='recover' and job.get('state')=='running'):
+        return '正在自动恢复', '核对当前账号的任务与平台回执。', 'logs'
+    if row.get('status')=='retrying':
+        return '等待自动重试', '连接或页面读取暂时异常。', 'logs'
+    if review and job.get('state')=='failed' and job.get('error')=='NEEDS_EVIDENCE_OR_REVIEW':
+        return '题目待复核', '待补充题目依据，尚未提交。', 'review'
+    if row.get('status')=='blocked':
+        return '任务待检查', '打开运行记录查看原因和已执行的恢复动作。', 'logs'
+    return None
+
+
 def review_phase_caption(job,include_failed=False):
     if not job or job.get('operation')!='review':return ''
     if include_failed and job.get('state')=='failed':

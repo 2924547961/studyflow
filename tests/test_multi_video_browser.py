@@ -109,7 +109,8 @@ def test_two_required_videos_play_and_finish_in_dom_order(monkeypatch,tmp_path):
                 assert cached['media_progress']['next_video_number']==number
                 assert cached['sample']['current_time']>0
                 d._watch_tick()
-                assert d._state['video_watch']['enabled']  # completed sibling must not stop video 2
+                watch=d._state['video_watch']
+                assert watch['enabled'], (number,watch['status'],watch.get('sample'),watch.get('reason'))
                 deadline=time.monotonic()+8
                 while d._state['video_watch']['enabled'] and time.monotonic()<deadline:
                     page.wait_for_timeout(100);d._watch_tick()
@@ -121,3 +122,100 @@ def test_two_required_videos_play_and_finish_in_dom_order(monkeypatch,tmp_path):
             assert d.control_owned_video(action='play')['status']=='already_completed'
             assert all(url.startswith('https://fixture.chaoxing.com/') for url in requests)
         finally:browser.close()
+
+
+@pytest.mark.skipif(os.environ.get('STUDYFLOW_BROWSER_FIXTURE_TEST')!='1',
+                    reason='Explicit offline browser test')
+def test_each_offered_native_rate_advances_real_frames(monkeypatch,tmp_path):
+    ffmpeg=shutil.which('ffmpeg')
+    if not ffmpeg:pytest.skip('Short fixture generation needs ffmpeg')
+    clip=tmp_path/'rates.mp4'
+    subprocess.run([ffmpeg,'-hide_banner','-loglevel','error','-f','lavfi','-i',
+        'testsrc=size=160x90:rate=24','-t','16','-pix_fmt','yuv420p',str(clip)],check=True)
+    media=clip.read_bytes()
+    player_html='''<style>
+        .vjs-playback-rate .menu {display:none}
+        .vjs-playback-rate:hover .menu {display:block}
+        .vjs-playback-rate:hover .menu.closed {display:none}
+        </style>
+        <video muted src="/rates.mp4"></video>
+        <button class="vjs-big-play-button" onclick="this.hidden=true;v.play()">Play</button>
+        <button class="vjs-play-control" onclick="v.paused?v.play():v.pause()">Toggle</button>
+        <div class="vjs-playback-rate">
+          <button class="vjs-playback-rate">Speed</button>
+          <div class="menu">
+            <button class="vjs-menu-item" data-rate="1.25" aria-checked="false">
+              <span class="vjs-menu-item-text">1.250 x</span><span>rate</span></button>
+            <button class="vjs-menu-item" data-rate="1.5" aria-checked="false">1.50 倍速</button>
+            <button class="vjs-menu-item" data-rate="2" aria-checked="false">2.0×</button>
+            <button class="vjs-menu-item" data-rate="2" hidden>2×</button>
+            <button class="vjs-menu-item" data-rate="1" aria-checked="true">1.0X</button>
+          </div>
+        </div>
+        <script>
+        const v=document.querySelector('video');
+        const options=[...document.querySelectorAll('.vjs-menu-item')];
+        const menu=document.querySelector('.menu');
+        document.querySelector('button.vjs-playback-rate').onmouseenter=()=>menu.classList.remove('closed');
+        window.activated=[];
+        for(const option of options) option.onclick=()=>{
+          window.activated.push(option.dataset.rate);
+          v.playbackRate=Number(option.dataset.rate);
+          options.forEach(item=>item.setAttribute('aria-checked', String(item===option)));
+          menu.classList.add('closed');
+        };
+        </script>'''
+    with sync_playwright() as pw:
+        browser=pw.chromium.launch(channel='msedge',headless=True)
+        try:
+            context=browser.new_context()
+            def route(request):
+                url=request.request.url
+                if url=='https://fixture.invalid/rates.mp4':
+                    request.fulfill(content_type='video/mp4',body=media)
+                elif url=='https://fixture.invalid/player':
+                    request.fulfill(content_type='text/html; charset=utf-8',body=player_html)
+                elif url=='https://fixture.invalid/lesson':
+                    request.fulfill(content_type='text/html',
+                                    body='<div class="ans-attach-ct"><iframe src="/player"></iframe></div>')
+                else:
+                    request.abort()
+            context.route('**/*',route)
+            page=context.new_page()
+            page.goto('https://fixture.invalid/lesson')
+            page.wait_for_function("document.querySelector('iframe').contentDocument.querySelector('video')?.readyState>=1")
+            frame=d._ordered_video_frame(page)
+            monkeypatch.setattr(d,'_state',{'generation':'offline-rate-fixture','headless':True})
+            monkeypatch.setattr(d,'_require_page',lambda:page)
+            monkeypatch.setattr(d,'_run',lambda fn:fn())
+            monkeypatch.setattr(d,'_cards',lambda _:[])
+            monkeypatch.setattr(d,'_check_gates',lambda _:None)
+            monkeypatch.setattr(d,'_arm_video_delivery',lambda _:None)
+            monkeypatch.setattr(d,'monitor_owned_video',lambda _:None)
+
+            for rate in (1.25,1.5,2,1):
+                result=d.control_owned_video(action='play',rate=rate)
+                assert result['rate_result'].get('menu_selected'), (rate, result['rate_result'], frame.evaluate('window.activated'))
+                assert result['playback_verified'] and result['effective_rate']==rate
+                assert result['sample']['playback_rate']==rate
+                frame.wait_for_timeout(330)
+                later=d._watch_sample(frame)
+                assert later['current_time']>result['sample']['current_time']
+                assert later['decoded_frames']>result['sample']['decoded_frames']
+
+            frame.locator('.vjs-menu-item[data-rate="2"]:not([hidden])').evaluate('el=>el.disabled=true')
+            d._state['video_watch']={'enabled':True,'status':'playing'}
+            blocked=d.control_owned_video(action='play',rate=2)
+            assert blocked['status']=='rate_not_applied' and blocked['effective_rate'] is None
+            assert not blocked['playback_verified']
+            assert blocked['playback_continues'] and blocked['continuing_playback_verified']
+            assert blocked['sample']['playback_rate']==1 and not blocked['sample']['paused']
+            assert d._state['video_watch']['enabled'] and d._state['requested_playback_rate']==1
+
+            d.control_owned_video(action='pause')
+            blocked=d.control_owned_video(action='play',rate=2)
+            assert blocked['status']=='rate_not_applied' and not blocked['playback_continues']
+            assert blocked['sample']['playback_rate']==1 and blocked['sample']['paused']
+            assert frame.evaluate('window.activated')==['1.25','1.5','2','1']
+        finally:
+            browser.close()

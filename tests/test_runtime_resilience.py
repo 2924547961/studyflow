@@ -63,6 +63,7 @@ def test_batch_pending_review_never_auto_retries(monkeypatch):
     monkeypatch.setattr(d.course_extension,'_pending',object())
     b._handle_failure(ValueError('Frame was detached'))
     assert b._state['status']=='blocked' and 'transient_recovery' not in b._state
+    assert b._state['user_action_required']
 
 
 def test_batch_transient_does_not_stop_queue_or_browser(monkeypatch):
@@ -76,6 +77,11 @@ def test_batch_transient_does_not_stop_queue_or_browser(monkeypatch):
     b._handle_failure(ValueError('Frame was detached'))
     assert b._state['status']=='blocked'
     assert b._state['error_code']=='TRANSIENT_RECOVERY_EXHAUSTED'
+    from chaoxing_learning_mcp.application_service import ApplicationService
+    service=ApplicationService(Mock())
+    service.start=Mock()
+    service.tick({'accounts':[{**b._state,'account_id':'fixture'}]})
+    service.start.assert_called_once_with('fixture','recover')
 
 
 def test_read_timeout_skips_only_confirmed_unpublished_quiz(monkeypatch):
@@ -103,6 +109,39 @@ def test_read_timeout_without_unpublished_marker_stays_blocked(monkeypatch):
     for _ in range(4):
         b._handle_failure(error)
     assert state['status']=='blocked' and state['error_code']=='TRANSIENT_RECOVERY_EXHAUSTED'
+
+
+def test_non_timeout_does_not_defer_a_task_even_if_inspection_would_find_unpublished_quiz(monkeypatch):
+    state={'status':'running','current':{'account_id':'a','course_id':'c','chapter_id':'k'}}
+    monkeypatch.setattr(b,'_state',state)
+    monkeypatch.setattr(b,'_save',lambda:None)
+    monkeypatch.setattr(d,'_state',{})
+    monkeypatch.setattr(d.course_extension,'_pending',None)
+    read=Mock(return_value={'teacher_quiz_unavailable':True})
+    monkeypatch.setattr(b,'inspect_current_task',read)
+    b._handle_failure(ValueError('Face verification required'))
+    read.assert_not_called()
+    assert state['status']=='awaiting_verification' and 'deferred_tasks' not in state
+
+
+@pytest.mark.parametrize('observed,chapter,pending,cleared',[
+    (29,'123',False,True),(22,'123',False,False),(29,'999',False,False),(29,'123',True,False)])
+def test_read_recovery_consumes_only_a_fresh_same_task_sample(monkeypatch,observed,chapter,pending,cleared):
+    state={'status':'running','error_code':'READ_TIMEOUT_TRANSIENT','retry_due':24,
+        'transient_recovery':{'error_code':'READ_TIMEOUT_TRANSIENT','attempts':1},
+        'current':{'account_id':'a','course_id':'courseid:1:clazzid:2','chapter_id':'123'}}
+    watch={'enabled':True,'status':'armed','sample_observed_monotonic':observed,
+        'page_url':f'https://mooc1.chaoxing.com/studentstudy?courseid=1&clazzid=2&chapterId={chapter}',
+        'sample':{'current_time':50,'paused':False,'ended':False}}
+    monkeypatch.setattr(b,'_state',state)
+    monkeypatch.setattr(d,'_state',{'account_id':'a','video_watch':watch,'submit_attempted':pending})
+    monkeypatch.setattr(d.course_extension,'_pending',None)
+    monkeypatch.setattr(b,'_step_impl',Mock())
+    monkeypatch.setattr(b,'_save',Mock())
+    monkeypatch.setattr(b.time,'monotonic',lambda:30)
+    b._step_locked()
+    assert ('error_code' not in state) is cleared
+    assert ('retry_due' not in state) is cleared
 
 
 def test_quiz_attention_owned_by_model_not_user(monkeypatch):
@@ -206,16 +245,19 @@ def test_real_bridge_reconnect_retains_mcp_process_without_browser(tmp_path):
 
 
 def test_dispatch_wrapper_recovers_for_already_running_old_loop(monkeypatch):
-    state={'status':'running','current':{'chapter_id':'c'}}
+    state={'status':'running','current':{'account_id':'a','course_id':'courseid:1:clazzid:2','chapter_id':'c'}}
     monkeypatch.setattr(b,'_state',state);monkeypatch.setattr(b,'_save',lambda:None)
-    monkeypatch.setattr(d,'_state',{'video_watch':{'status':'playing'}})
+    monkeypatch.setattr(d,'_state',{'account_id':'a','video_watch':{}})
     monkeypatch.setattr(d.course_extension,'_pending',None)
     calls=[]
     def step():
         calls.append(1)
         if len(calls)==1:raise ValueError('Frame was detached')
+        d._state['video_watch'].update(status='playing',enabled=True,sample_observed_monotonic=2,
+            page_url='https://mooc1.chaoxing.com/studentstudy?courseid=1&clazzid=2&chapterId=c',
+            sample={'paused':False,'ended':False})
     monkeypatch.setattr(b,'_step_impl',step)
-    monkeypatch.setattr(b.time,'monotonic',Mock(side_effect=[0,2]))
+    monkeypatch.setattr(b.time,'monotonic',Mock(side_effect=[0,2,2]))
     b._step()
     assert len(calls)==2 and state['status']=='running'
     assert 'transient_recovery' not in state and 'error_code' not in state

@@ -2,12 +2,18 @@
 from urllib.parse import unquote, urlparse
 
 def snapshot(account):
+    if getattr(account, 'verification_required', False):
+        from .client import PlatformVerificationRequired
+        raise PlatformVerificationRequired('VERIFICATION_REQUIRED')
     if not account.logged_in:return None
     return dict(account_id=account.account_id,landing_url=account.landing_url,
         cookies=[dict(name=c.name,value=c.value,domain=c.domain,path=c.path,
                       secure=c.secure,expires=c.expires) for c in account.session.cookies])
 
 def restore(account,payload):
+    if getattr(account, 'verification_required', False):
+        from .client import PlatformVerificationRequired
+        raise PlatformVerificationRequired('VERIFICATION_REQUIRED')
     if payload.get('account_id')!=account.account_id:raise ValueError('SESSION_ACCOUNT_MISMATCH')
     cookies=payload.get('cookies')
     if not isinstance(cookies,list) or not cookies:raise ValueError('SESSION_COOKIES_REQUIRED')

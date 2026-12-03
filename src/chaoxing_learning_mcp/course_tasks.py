@@ -197,7 +197,7 @@ def setup_learning_accounts(accounts: list[dict[str,Any]], sender_email: str = '
     from . import smtp_notifications
     if not accounts:raise ValueError('At least one learning account required')
     if execution_mode not in ('parallel','sequential'):raise ValueError('Invalid execution mode')
-    if rate not in (1,1.25,2):raise ValueError('Rate must be 1, 1.25 or 2')
+    if rate not in (1,1.25,1.5,2):raise ValueError('Rate must be 1, 1.25, 1.5 or 2')
     course_lists=[record.get('courses') for record in accounts]
     if any(c is not None for c in course_lists) and not all(isinstance(c,list) and c for c in course_lists):
         raise ValueError('Supply a nonempty course list for every account, or omit all lists')

@@ -10,6 +10,151 @@ def question(n):
             'type_hint':'single_choice','options':[{'letter':'A','text':'yes'},{'letter':'B','text':'no'}]}
 
 
+class NumberedAdapter:
+    def __init__(self, cached=('2','3')):
+        self.questions=[question(n) for n in range(1,5)]
+        self.cached=set(cached)
+        self.saved=[]
+        self.position=1
+        self.moves=[]
+        self.cleared=threading.Event()
+
+    def current(self):
+        return {'state':{'start':str(self.position-1)},'questions':[self.questions[self.position-1]],
+                'question_token':f'token-{self.position}'}
+
+    def route(self,account,tool,**args):
+        current=self.current()
+        progress={'state':'ready','total':4,'saved_count':len(self.saved),'saved_question_ids':list(self.saved)}
+        if tool=='preview_owned_exam_questions':return {}
+        if tool=='return_owned_exam_question':return {'current':current}
+        if tool=='read_owned_exam_question':
+            return {'all_reviewed_answers_match':len(self.saved)==4,'progress':progress}
+        if tool=='owned_exam_review_inventory':
+            return {'total':4,'question_order':['1','2','3','4'],'cached_question_ids':list(self.cached),
+                    'questions':[q for q in self.questions if q['question_id'] not in self.cached]}
+        if tool=='stage_owned_exam_reviews':
+            self.cached.update(str(int(p['fingerprint'],16)) for p in args['plans'])
+            return {}
+        if tool=='run_owned_exam_queue' and args.get('question_number'):
+            self.position=args['question_number']
+            self.moves.append(self.position)
+            return {'reason':'numbered_question_opened','current':self.current()}
+        if tool=='run_owned_exam_queue':
+            assert args['expected_question_token']==current['question_token']
+            assert str(self.position) in self.cached
+            self.saved.append(str(self.position))
+            if self.saved==['2','3']:self.cleared.set()
+            self.position=min(4,self.position+1)
+            return {'progress':{**progress,'saved_question_ids':list(self.saved),'saved_count':len(self.saved)},
+                    'current':self.current()}
+        raise AssertionError(tool)
+
+
+def test_cached_questions_continue_without_a_model_and_leave_uncertain_questions_pending():
+    adapter=NumberedAdapter()
+    result=ExamCoordinator(adapter).fast_stream('fixture',None)
+    assert adapter.saved==['2','3']
+    assert result['status']=='review_pending' and result['pending_question_numbers']==[1,4]
+
+
+def test_last_reviewed_question_is_saved_even_when_an_earlier_question_is_pending():
+    class FinalQuestionAdapter(NumberedAdapter):
+        def __init__(self):
+            super().__init__(cached=('2','3','4'))
+            self.return_count=0
+
+        def route(self,account,tool,**args):
+            before=self.position
+            result=super().route(account,tool,**args)
+            if tool=='return_owned_exam_question':
+                self.return_count+=1
+            if tool=='run_owned_exam_queue' and not args.get('question_number') and before==4:
+                return {'progress':result['progress'],'preview':{'all_questions_loaded':True}}
+            return result
+
+    adapter=FinalQuestionAdapter()
+    result=ExamCoordinator(adapter).fast_stream('fixture',None)
+    assert adapter.saved==['2','3','4'] and adapter.return_count==2
+    assert result['status']=='review_pending' and result['pending_question_numbers']==[1]
+
+
+def test_numbered_queue_returns_to_first_question_after_model_review_arrives():
+    adapter=NumberedAdapter()
+    class Solver:
+        def solve_batch(self,obs,evidence):
+            assert adapter.cleared.wait(timeout=4)
+            return {'answers':['A','A'],'reviews':[{'model_reviewed':True,'certain':True,'basis':'fixture'}]*2}
+    result=ExamCoordinator(adapter).fast_stream('fixture',Solver())
+    assert adapter.saved==['2','3','1','4']
+    assert adapter.moves==[2,1,4]
+    assert result['status']=='review_complete' and result['saved_count']==4
+
+
+def test_numbered_queue_uses_stage_receipt_for_previously_saved_answer():
+    class ExistingAnswerAdapter(NumberedAdapter):
+        def route(self,account,tool,**args):
+            result=super().route(account,tool,**args)
+            if tool=='stage_owned_exam_reviews':
+                self.saved.append('1')
+                return {'saved_question_ids':list(self.saved)}
+            return result
+
+    adapter=ExistingAnswerAdapter()
+    class Solver:
+        def solve_batch(self,obs,evidence):
+            assert adapter.cleared.wait(timeout=4)
+            return {'answers':['A','A'],'reviews':[{'model_reviewed':True,'certain':True,'basis':'fixture'}]*2}
+
+    result=ExamCoordinator(adapter).fast_stream('fixture',Solver())
+    assert adapter.saved==['2','3','1','4']
+    assert adapter.moves==[2]
+    assert result['status']=='review_complete'
+
+
+def test_numbered_queue_reads_once_after_question_changes_before_save():
+    class ChangedQuestionAdapter(NumberedAdapter):
+        def __init__(self):
+            super().__init__()
+            self.calls=[]
+
+        def route(self,account,tool,**args):
+            self.calls.append((tool,args))
+            if tool=='run_owned_exam_queue' and not args.get('question_number'):
+                self.position=3
+                assert args['expected_question_token']=='token-2'
+                return {'reason':'question_changed','current':self.current(),'platform_write':False}
+            return super().route(account,tool,**args)
+
+    adapter=ChangedQuestionAdapter()
+    with pytest.raises(ActionError,match='EXAM_QUESTION_CHANGED_NO_REPLAY'):
+        ExamCoordinator(adapter).fast_stream('fixture',None)
+    assert adapter.calls[-2:]==[
+        ('run_owned_exam_queue',{'max_steps':1,'expected_question_token':'token-2'}),
+        ('read_owned_exam_question',{}),
+    ]
+    assert adapter.moves==[2] and adapter.saved==[]
+
+
+def test_owned_exam_worker_rejects_stale_token_before_resolving_answer(monkeypatch):
+    from chaoxing_learning_mcp import course_direct,owned_exam
+    from chaoxing_learning_mcp.exam import EXAM_PATH
+
+    driver=Mock()
+    driver.page.url=f'https://exam.example{EXAM_PATH}'
+    driver.read.return_value={'question_token':'token-3'}
+    driver.run.state='ready'
+    monkeypatch.setattr(owned_exam,'_driver',lambda:driver)
+    monkeypatch.setattr(course_direct,'_run',lambda operation:operation())
+    monkeypatch.setattr(course_direct,'_check_gates',Mock())
+
+    result=owned_exam.run_owned_exam_queue(max_steps=1,expected_question_token='token-2')
+
+    assert result['reason']=='question_changed' and result['platform_write'] is False
+    driver.resolve.assert_not_called()
+    driver.step.assert_not_called()
+
+
 class Adapter:
     def __init__(self,n=12):self.questions=[question(i) for i in range(1,n+1)];self.plans={};self.saved=[];self.writer=threading.get_ident()
     def route(self,account,tool,**args):
@@ -204,3 +349,33 @@ def test_exam_normalization_passes_actual_backend_option_validator_without_inven
     normalized['reviews'][0]['option_checks']['A']['addresses_exact_question']=False
     again=normalize_proposal([q],normalized)
     with pytest.raises(ValueError,match='membership'):quiz._validate_reviews([q],again['answers'],again['reviews'])
+
+
+@pytest.mark.parametrize('another_question_uncertain',[False,True])
+def test_unobserved_search_citation_blocks_only_the_affected_question(another_question_uncertain):
+    reviewer=ModelReviewer('https://example.com','user-selected','fixture')
+    questions=[question(n) for n in range(1,5)]
+    known={'model_reviewed':True,'certain':True,'basis':'first review'}
+    uncertain={'model_reviewed':True,'certain':False,'basis':'needs evidence'}
+    initial=EvidenceReviewError({'answers':['A','A','A','A'],
+        'reviews':[known,uncertain,uncertain,uncertain]},questions)
+    observed_url='https://example.com/observed'
+    second_review={'answers':['B','B','B'],'reviews':[
+        {**known,'used_web_search':True,'sources':['https://example.com/unobserved']},
+        {**known,'used_web_search':True,'sources':[observed_url]},
+        uncertain if another_question_uncertain else known]}
+    if another_question_uncertain:
+        reviewer.review=Mock(side_effect=EvidenceReviewError(second_review,questions[1:]))
+    else:
+        reviewer.review=Mock(return_value=second_review)
+    with patch('question_search.search_batch',return_value=[{'sources':[]},
+               {'sources':[{'url':observed_url}]},{'sources':[]}]),pytest.raises(EvidenceReviewError) as error:
+        reviewer.resolve_pending({'questions':questions},initial)
+
+    resolved=error.value.proposal
+    assert resolved['answers']==['A','A','B','B']
+    assert resolved['reviews'][0]==known
+    assert resolved['reviews'][1]['basis']=='SEARCH_SOURCE_NOT_OBSERVED'
+    assert resolved['reviews'][2]['sources']==[observed_url]
+    assert [item['number'] for item in error.value.pending]==([2,4] if another_question_uncertain else [2])
+    assert initial.proposal['reviews'][1]==uncertain

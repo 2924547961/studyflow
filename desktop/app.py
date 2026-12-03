@@ -4,8 +4,9 @@ import sys
 import time
 import base64
 from concurrent.futures import ThreadPoolExecutor
-from PyQt6.QtCore import Qt, QTimer, QObject, pyqtSignal
-from PyQt6.QtGui import QFontDatabase, QFont,QPixmap,QIcon
+from threading import Lock
+from PyQt6.QtCore import Qt, QTimer, QObject, QUrl, QSignalBlocker, pyqtSignal
+from PyQt6.QtGui import QFontDatabase, QFont,QPixmap,QIcon,QDesktopServices
 from PyQt6.QtWidgets import (QApplication,QMainWindow,QWidget,QVBoxLayout,QHBoxLayout,
     QLabel,QPushButton,QTableWidget,QTableWidgetItem,QHeaderView,QTabWidget,QFormLayout,
     QLineEdit,QComboBox,QPlainTextEdit,QDialog,QDialogButtonBox,QMessageBox,QCheckBox,QListWidgetItem,QInputDialog,QScrollArea,QSystemTrayIcon,QMenu,QStyle)
@@ -14,12 +15,16 @@ from service_client import ApplicationClient,ModelSelection
 
 from theme import STYLE
 from ui import build_ui
+from homework_panel import TASK_PREFIX as HOMEWORK_TASK
 from core import audit_data
-from presentation import PRESETS,readable_event,import_profile,export_profile,media_caption,media_sync_caption,running_account_count,review_phase_caption
+from presentation import PRESETS,readable_event,import_profile,export_profile,media_caption,media_sync_caption,running_account_count,review_phase_caption,recovery_feedback
+from chaoxing_learning_mcp.application_service import requires_account_action,verification_required
 
 STATUS={'running':'运行中','starting':'启动中','awaiting_review':'正在处理题目',
         'awaiting_verification':'等待本人验证','blocked':'需要检查','completed':'已完成','stopped':'已暂停',
         'ready':'已登录 · 待安排','login_required':'需要登录'}
+BROWSER_MODES={'headless':'无头','minimized':'有头'}
+BROWSER_CHANGES=('打开交互浏览器','返回后台','启动账号','切换浏览器模式','关闭账号')
 ERRORS={'MODEL_OUTPUT_LIMIT_REACHED':'模型在给出完整答案前达到输出上限；未提交，请增加输出预算后重新审阅。','MODEL_NOT_CONFIGURED':'先在“模型服务”选择并应用一个模型。',
     'MODEL_PROVIDER_REQUIRED':'请先手动选择服务商。',
     'MODEL_NAME_REQUIRED':'请选择或填写模型名称，再点击应用。',
@@ -41,7 +46,11 @@ ERRORS={'MODEL_OUTPUT_LIMIT_REACHED':'模型在给出完整答案前达到输出
     'EXAM_REVIEW_OR_READBACK_REQUIRED':'有答案差异或缺少审阅，已保留页面，请查看整卷。',
     'EXAM_RESULT_UNKNOWN_NO_REPLAY':'保存结果待确认，已停止重复操作。',
     'SELECT_AT_LEAST_ONE_COURSE':'至少勾选一门课程。',
-    'ACCOUNT_BROWSER_NOT_RUNNING':'该账号浏览器未运行，请点击“连接账号”。',
+    'ACCOUNT_BROWSER_NOT_RUNNING':'该账号浏览器尚未连接，可在账号管理连接账号。',
+    'ACCOUNT_STARTUP_TIMEOUT':'浏览器启动尚未确认，可重新同步状态。',
+    'VERIFICATION_REQUIRED':'平台要求本人验证，请点击“打开验证”。',
+    'BROWSER_HANDOFF_FAILED_ORIGINAL_PRESERVED':'切换失败，原浏览器和学习队列已保留。',
+    'OWNED_WINDOW_RESTORE_FAILED':'浏览器仍在运行，窗口显示失败，可再次点击“显示学习网页”。',
     'BROWSER_AUTHENTICATION_EXPIRED':'浏览器登录已失效，请在该账号浏览器重新登录；课程完成记录保留。',
     'BROWSER_RECOVERY_STATE_INVALID':'浏览器恢复遇到课程索引越界（IndexError）；浏览器未启动，需加载修复后再启动。',
     'BROWSER_CLOSED':'该账号浏览器已关闭，请点击“连接账号”恢复；有待确认提交时保留现场。',
@@ -59,7 +68,7 @@ class Events(QObject):
     failed=pyqtSignal(str,str)
     progress=pyqtSignal(object)
     audit=pyqtSignal(object)
-    media=pyqtSignal(object)
+    media=pyqtSignal()
 
 def record_desktop_fault(exc_type,tb,path=None):
     """Persist exception location only; never exception text, locals or credentials."""
@@ -82,20 +91,25 @@ class Window(QMainWindow):
         super().__init__();self.adapter=adapter;self.closed=False
         self.application=ApplicationClient(adapter) if adapter else None
         self.coordinator=self.application;self.exams=self.application
-        self.backend_jobs={};self.backend_seen={};self.backend_cursor=0;self.backend_ready=False;self.backend_snapshot={}
+        self.backend_jobs={};self.backend_seen={};self.backend_cursor=0;self.backend_ready=False;self.backend_snapshot={};self.backend_pid=None
         self.model=None;self.rows={};self.busy=set();self.auto_attempts=set()
-        self.browser_live={};self.browser_due={};self.course_due={};self.exam_intents={};self.exam_run_ids={};self.exam_requested_course={}
-        self.pool=ThreadPoolExecutor(max_workers=8);self.events=Events()
+        self.browser_live={};self.browser_modes={};self.browser_mode_drafts={}
+        self.browser_due={};self.browser_changed_at={};self.browser_entry_started={}
+        self.course_due={};self.exam_due={};self.exam_intents={};self.exam_run_ids={};self.exam_requested_course={}
+        self.pool=ThreadPoolExecutor(max_workers=8)
+        self.status_pool=ThreadPoolExecutor(max_workers=2,thread_name_prefix='studyflow-status')
+        self.events=Events()
         self.events.done.connect(self.done);self.events.failed.connect(self.failed)
         self.events.progress.connect(self.exam_progress)
         self.setWindowTitle('StudyFlow · 学程桌面');self.resize(1380,900);self.setMinimumSize(1050,720)
         from importlib.resources import files
         self.setWindowIcon(QIcon(str(files('chaoxing_learning_mcp').joinpath('assets/studyflow.ico'))))
-        self.profiles={};self.course_lists={};self.queue_drafts={};self.prepared_exams={}
+        self.profiles={};self.course_lists={};self.queue_drafts={};self.prepared_exams={};self.exam_snapshots={}
         self.finishing=set();self.grade_seen=set();self.replay_seen=set();self.replay_policy_due={}
         self.last_errors={}
         self.audit_rows=[];self.last_states={};self.sample_due={};self.mail_due={};self.recoveries=set();self.live_samples={}
         self.media_invalidated={}
+        self.media_lock=Lock();self.pending_media={}
         self.account_modes={};self.browser_views={};self.active_provider='';self.journal_seen=set();self.completion_seen=set();self.mail_seen=set()
         build_ui(self)
         self.exit_requested=False;self.tray=None
@@ -109,20 +123,40 @@ class Window(QMainWindow):
             self.tray.activated.connect(lambda reason:self.show_panel() if reason==QSystemTrayIcon.ActivationReason.DoubleClick else None)
             self.tray.show()
         self.events.audit.connect(self.append_audit)
-        self.events.media.connect(self.update_media)
-        if self.application:self.application.start_media_stream(self.events.media.emit)
+        self.events.media.connect(self.flush_media,Qt.ConnectionType.QueuedConnection)
+        if self.application:self.application.start_media_stream(self.queue_media)
         if adapter:adapter.on_event=self.events.audit.emit
         self.timer=QTimer(self);self.timer.timeout.connect(self.poll);self.timer.start(2000)
         self.auto.toggled.connect(self.configure_automation)
         self.review_mode.currentIndexChanged.connect(self.configure_automation)
         QTimer.singleShot(0,self.poll)
+    def queue_media(self,data):
+        if self.closed:return
+        aid=data['account_id']
+        with self.media_lock:
+            notify=not self.pending_media
+            pending=self.pending_media.setdefault(aid,[])
+            if not data.get('current'):
+                pending[:]=[{**data,'_received_at':time.monotonic()}]
+            elif pending and pending[-1].get('current'):
+                pending[-1]=data
+            else:
+                pending.append(data)
+        if notify:self.events.media.emit()
+
+    def flush_media(self):
+        with self.media_lock:
+            pending,self.pending_media=self.pending_media,{}
+        for account_events in pending.values():
+            for data in account_events:self.update_media(data)
+
     def update_media(self,data):
         if self.closed:return
         aid=data.get('account_id');row=self.rows.get(aid);current=data.get('current') or {}
         if not row:return
         existing=row.get('current') or {}
         if not current:
-            self.media_invalidated[aid]=time.monotonic();self.live_samples.pop(aid,None)
+            self.media_invalidated[aid]=data.get('_received_at',time.monotonic());self.live_samples.pop(aid,None)
             existing.pop('sample',None);existing['media_transition']=True
             for index in range(self.table.rowCount()):
                 item=self.table.item(index,0)
@@ -155,21 +189,32 @@ class Window(QMainWindow):
         def run():
             try:self.events.done.emit(key,fn())
             except Exception as e:self.events.failed.emit(key,str(e) if isinstance(e,ActionError) else type(e).__name__)
-        self.pool.submit(run)
+        executor=self.status_pool if key in ('status','后台服务') else self.pool
+        executor.submit(run)
     def poll(self):
         if self.closed:return
         if self.adapter:
+            now=time.monotonic();selected=self.selected();page=self.nav.currentRow()
             self.task('status',self.adapter.snapshot)
             if self.application:self.task('后台服务',lambda:self.application.call('status',after=self.backend_cursor))
             for aid,row in tuple(self.rows.items()):
-                now=time.monotonic()
-                if row.get('status')!='login_required' and aid not in self.course_lists and now>=self.course_due.get(aid,0):
-                    self.course_due[aid]=now+60
-                    self.task('课程清单:'+aid,lambda aid=aid:{'account_id':aid,'result':self.adapter.route(aid,'list_courses')})
-                if not self.exam_operation_active(aid) and now>=self.browser_due.get(aid,0):
+                manual_gate=requires_account_action(row)
+                status=row.get('status')
+                catalog_visible=aid==selected and page in (2,3)
+                cache_only=not (catalog_visible and status in ('ready','stopped','completed'))
+                catalog_request=(aid,cache_only)
+                if (not manual_gate and status not in ('login_required','starting') and aid not in self.course_lists
+                    and now>=self.course_due.get(catalog_request,0)):
+                    self.course_due[catalog_request]=now+60
+                    self.task('课程清单:'+aid,lambda aid=aid,cache_only=cache_only:{
+                        'account_id':aid,'cache_only':cache_only,
+                        'result':self.adapter.route(aid,'list_courses',**({'cached_only':True} if cache_only else {}))})
+                if not self.browser_change_pending(aid) and not self.exam_operation_active(aid) and now>=self.browser_due.get(aid,0):
                     self.browser_due[aid]=now+15
-                    self.task('浏览器状态:'+aid,lambda aid=aid:self.adapter.route(aid,'browser_status'))
-                if row.get('status') in ('running','awaiting_review','retrying','blocked'):
+                    self.task('浏览器状态:'+aid,lambda aid=aid,now=now:{
+                        **self.adapter.route(aid,'browser_status'),'_requested_at':now})
+                if (not manual_gate and not row.get('worker_terminal')
+                        and row.get('status') in ('running','awaiting_review','retrying','blocked')):
                     self.task('实时进度:'+aid,lambda aid=aid:self.adapter.route(aid,'learning_batch_status'))
             health={'auto_review':self.auto.isChecked(),'model_calls':self.model.calls if self.model else 0,
                     'model_tokens':self.model.tokens if self.model else 0,'busy_actions':list(self.busy),
@@ -177,9 +222,14 @@ class Window(QMainWindow):
             'errors':dict(self.last_errors),'pending_reviews':audit_data(self.coordinator.pending if self.coordinator else {}),'model_error':getattr(self.model,'last_error',{}) if self.model else {}}
             self.task('clientstatus',lambda:self.adapter.call('desktop_report_state',{'client_state':health}))
             for aid in tuple(self.finishing):self.task('交卷状态:'+aid,lambda aid=aid:self.adapter.route(aid,'owned_exam_finish_status'))
-            for aid in set(self.exam_intents)|({self.selected()} if self.selected() else set()):
-                if aid in self.finishing:continue
-                refresh=not self.exam_operation_active(aid)
+            exam_accounts=set(self.exam_intents)
+            if selected and page==3:exam_accounts.add(selected)
+            for aid in exam_accounts:
+                row=self.rows.get(aid,{})
+                if aid in self.finishing or requires_account_action(row) or now<self.exam_due.get(aid,0):continue
+                refresh=(self.browser_live.get(aid) is True and row.get('status') not in ('running','retrying')
+                         and not self.exam_operation_active(aid))
+                self.exam_due[aid]=now+5
                 self.task('考试进度:'+aid,lambda aid=aid,refresh=refresh:self.adapter.route(aid,'owned_exam_finish_status',refresh=refresh))
     def append_audit(self,event):
         event=audit_data(event);event['time']=time.strftime('%H:%M:%S')
@@ -194,7 +244,7 @@ class Window(QMainWindow):
             if len(self.journal_seen)>5000:self.journal_seen.clear()
             self.journal_seen.add(identity)
         self.audit_rows.append(event);self.audit_rows=self.audit_rows[-1500:]
-        self.filter_audit()
+        if self.nav.currentRow()==7:self.filter_audit()
     def filter_audit(self):
         query=self.log_search.text().strip().lower()
         selected=self.selected() if self.log_current.isChecked() else None
@@ -219,7 +269,8 @@ class Window(QMainWindow):
         return aid in self.backend_jobs or any(prefix+aid in self.busy for prefix in ('自动故障处理:','只读恢复:','接续只读恢复:','提交回读恢复:','审阅 ',
             '启动账号:','关闭账号:','打开交互浏览器:','返回后台:','启动队列:')) or self.exam_operation_active(aid)
     def schedule_recovery(self,aid,scene):
-        if not self.adapter or self.recovery_busy(aid) or scene in self.recoveries:return
+        if (not self.adapter or requires_account_action(self.rows.get(aid,{}))
+                or self.recovery_busy(aid) or scene in self.recoveries):return
         self.recoveries.add(scene)
         self.help_recovery.appendPlainText(aid+'：检测到故障，正在自动核验当前任务。')
         self.task('自动故障处理:'+aid,lambda aid=aid:self.auto_repair(aid))
@@ -231,7 +282,6 @@ class Window(QMainWindow):
         self.auto.blockSignals(True)
         self.auto.setChecked(preferences.get('auto_review',False))
         self.auto.blockSignals(False)
-        self.configure_automation()
     def configure_automation(self,*_):
         if self.application:
             enabled=self.auto.isChecked();cache_only=self.review_mode.currentIndex()==1
@@ -241,6 +291,9 @@ class Window(QMainWindow):
     def done(self,key,data):
         self.busy.discard(key)
         self.last_errors.pop(key,None)
+        if key.startswith(HOMEWORK_TASK):
+            self.homework.finish(key.removeprefix(HOMEWORK_TASK), data)
+            return
         if key.startswith('审阅 ') and isinstance(data,dict) and data.get('confirmed') is True:
             # A next popup can arrive before the two-second UI poll observes the
             # intervening playing state. Per-question write guards remain in core.
@@ -252,11 +305,22 @@ class Window(QMainWindow):
             return
         if key=='clientstatus':return
         if key=='后台服务':
+            new_cursor=data.get('event_cursor',self.backend_cursor)
+            new_pid=data.get('backend_pid')
+            restarted=(new_cursor<self.backend_cursor
+                       or (self.backend_pid is not None and new_pid is not None and new_pid!=self.backend_pid))
+            if restarted:self.backend_seen.clear()
+            self.backend_pid=new_pid
             self.backend_snapshot=data
-            self.backend_cursor=data.get('event_cursor',self.backend_cursor)
+            self.backend_cursor=0 if restarted else new_cursor
+            self.dashboard.show_connection(service=True)
             self.backend_jobs={j['account_id']:j for j in data.get('jobs',[]) if j['state']=='running'}
             self.application.pending=data.get('pending_reviews',{})
             model=data.get('model',{});first=not self.backend_ready;self.backend_ready=True
+            if (first or restarted) and 'auto_review' in data and '自动处理设置' not in self.busy:
+                with QSignalBlocker(self.auto),QSignalBlocker(self.review_mode):
+                    self.auto.setChecked(data['auto_review'])
+                    self.review_mode.setCurrentIndex(1 if data.get('cache_only') else 0)
             if model.get('configured'):
                 self.model=ModelSelection(model);self.active_provider=model['provider']
                 self.profiles.update(model.get('profiles',{}))
@@ -272,7 +336,10 @@ class Window(QMainWindow):
                 if self.backend_seen.get(job['id'])==job['state']:continue
                 self.backend_seen[job['id']]=job['state']
                 if job['state']=='failed':self.append_audit({'account':job['account_id'],'event':'后台任务未完成','error':job['error']})
-                elif job['state']=='completed':self.append_audit({'account':job['account_id'],'event':'后台任务完成','result':job['result']})
+                elif job['state']=='completed':
+                    result=job.get('result') or {}
+                    event='其余题目待核实' if result.get('status')=='review_pending' else '后台任务完成'
+                    self.append_audit({'account':job['account_id'],'event':event,'result':result})
             self.update_actions()
             self.model_active.setText('当前已应用  /  '+self.active_provider+' · '+self.model.model if self.model else '当前已应用  /  尚未选择模型')
             self.dashboard.update_snapshot(self.rows,self.selected(),data)
@@ -288,6 +355,8 @@ class Window(QMainWindow):
             if show_requested>getattr(self,'last_show_request',0):
                 self.last_show_request=show_requested;self.show_panel()
             evidence_map=data.get('review_evidence',{})
+            self.dashboard.show_connection(account=True)
+            service_jobs={j['account_id']:j for j in self.backend_snapshot.get('jobs',[])}
             accounts=data.get('accounts',[]);selected=self.selected();self.rows={a['account_id']:a for a in accounts}
             self.account_picker.blockSignals(True);self.account_picker.clear()
             for a in accounts:self.account_picker.addItem(a['account_id']+' · '+str(a.get('username_hint') or '独立账号'),a['account_id'])
@@ -302,6 +371,9 @@ class Window(QMainWindow):
             for i,a in enumerate(accounts):
                 current=a.get('current') or {};sample=current.get('sample') or {};age=current.get('sample_age_seconds')
                 aid=a['account_id'];now=time.monotonic()
+                if requires_account_action(a):
+                    self.last_errors.pop('实时进度:'+aid,None)
+                    self.last_errors.pop('课程清单:'+aid,None)
                 for account in a.get('details',{}).get('accounts',[]):
                     for course in account.get('courses',[]):
                         identity=(aid,course.get('course_id') or course.get('name'))
@@ -334,7 +406,7 @@ class Window(QMainWindow):
                 recovery=('task_fault',aid,current.get('course_id'),current.get('chapter_id'),
                     (current.get('media_progress') or {}).get('next_video_number'),
                     a.get('attention'),a.get('error_code'),int(sample.get('current_time') or 0))
-                if (a.get('status') in ('blocked','awaiting_review') and (a.get('error_code') in ('TASK_INSPECTION_REQUIRED','TRANSIENT_RECOVERY_EXHAUSTED',
+                if (not self.application and a.get('status') in ('blocked','awaiting_review') and (a.get('error_code') in ('TASK_INSPECTION_REQUIRED','TRANSIENT_RECOVERY_EXHAUSTED',
                         'WORKER_TOOL_FAILED','WORKER_TASK_FAILED','TASK_START_FAILED','BROWSER_ACTION_TIMEOUT','BROWSER_CLOSED')
                     or str(a.get('attention','')).startswith('Video ended; confirm platform directory')
                     or a.get('attention')=='Playback needs inspection')):
@@ -343,12 +415,13 @@ class Window(QMainWindow):
                 from dashboard import state_label
                 completed=state_label(a)=='课程已完成'
                 recovering=any(prefix+aid in self.busy for prefix in ('只读恢复:','接续只读恢复:','提交回读恢复:','自动故障处理:'))
-                verification_required=(a.get('status')=='awaiting_verification' or a.get('error_code')=='VERIFICATION_REQUIRED')
-                hint=('查看完成明细' if completed else '请在学习网页完成验证' if verification_required else
-                    '正在核验答案' if a.get('status')=='awaiting_review' else '按课程顺序继续' if a.get('status')=='running' else
-                    '正在检查并恢复' if recovering else '请查看最新诊断后重试')
-                values=[a['account_id'],('课程已完成' if completed else '正在自动恢复' if recovering else '正在完成章节测验' if a.get('attention')=='chapter_quiz' else '正在处理视频弹题' if a.get('attention')=='video_question' else STATUS.get(a['status'],a['status'])),current.get('chapter') or ('已选课程全部完成' if completed else '尚未开始课程'),media if sample else '—',
-                        media_sync_caption(current,a.get('status')),hint]
+                feedback=recovery_feedback(a,service_jobs.get(aid),recovering=recovering)
+                label=feedback[0] if feedback else '课程已完成' if completed else STATUS.get(a['status'],a['status'])
+                hint=feedback[1] if feedback else ('查看完成明细' if completed else
+                    '正在核验答案' if a.get('status')=='awaiting_review' else
+                    '按课程顺序继续' if a.get('status')=='running' else '可选择课程或查看当前状态')
+                values=[a['account_id'],label,current.get('chapter') or ('已选课程全部完成' if completed else '—'),
+                        media if sample else '—',media_sync_caption(current,a.get('status')),hint]
                 for j,v in enumerate(values):self.table.setItem(i,j,QTableWidgetItem(str(v)))
                 if a['account_id']==selected:self.table.selectRow(i)
                 if a.get('status')=='running':self.auto_attempts={x for x in self.auto_attempts if x[0]!=a['account_id']}
@@ -360,8 +433,8 @@ class Window(QMainWindow):
                     if identity not in self.auto_attempts:
                         self.auto_attempts.add(identity);self.start_review(a['account_id'],a['attention'],extra,attached)
             self.table.blockSignals(False)
-            self.banner.setText(f"已连接 · {len(accounts)} 个独立账号 · 更新于 {time.strftime('%H:%M:%S')} · 页面由事件 / 预计结束时间调度")
-            verification_count=sum(a.get('status')=='awaiting_verification' or a.get('error_code')=='VERIFICATION_REQUIRED' for a in accounts)
+            self.banner.setText(f"已连接 · {len(accounts)} 个独立账号 · 更新于 {time.strftime('%H:%M:%S')} · 状态持续同步")
+            verification_count=sum(verification_required(a) for a in accounts)
             self.summary.setText(f"账号 {len(accounts)}   ·   运行 {running_account_count(accounts)}   ·   本人验证 {verification_count}")
             if selected != self.selected():self.render_courses();self.details()
             self.update_actions()
@@ -378,7 +451,7 @@ class Window(QMainWindow):
             else:self.append_audit({'account':aid,'event':'提交只读核验待处理','error':data.get('reason','GRADING_READBACK_FAILED'),'automatic_resubmit':False})
         elif key.startswith('自动故障处理:'):
             aid=key.split(':',1)[1]
-            if data.get('recovery_kind')=='submission_readback' and not data.get('recovered'):
+            if not self.application and data.get('recovery_kind')=='submission_readback' and not data.get('recovered'):
                 self.submission_checks=getattr(self,'submission_checks',{});self.submission_checks[aid]=0
                 self.done('提交回读恢复:'+aid,data)
             if data.get('resumed'):
@@ -432,10 +505,11 @@ class Window(QMainWindow):
                 code=data.get('error_code') or next((r.get('error_code') for r in data.get('results',[]) if r.get('error_code')),'COURSE_QUEUE_START_FAILED')
                 self.failed(key,code);return
             if data.get('configuration_reused'):
-                mode_index=self.queue_mode.findData(data.get('effective_browser_mode'))
-                rate_index=self.queue_rate.findData(data.get('effective_rate'))
-                if mode_index>=0:self.queue_mode.setCurrentIndex(mode_index)
-                if rate_index>=0:self.queue_rate.setCurrentIndex(rate_index)
+                aid=key.split(':',1)[1]
+                self.account_modes[aid]=data.get('effective_browser_mode')
+                if aid==self.selected():
+                    rate_index=self.queue_rate.findData(data.get('effective_rate'))
+                    if rate_index>=0:self.queue_rate.setCurrentIndex(rate_index)
             results=data.get('results',[])
             state=next((r.get('worker_status') for r in results if r.get('account_id')==key.split(':',1)[1]),None)
             inherited_note='已沿用后台原浏览器模式与倍速；' if data.get('configuration_reused') else ''
@@ -452,6 +526,7 @@ class Window(QMainWindow):
             aid=data['account_id'];result=data['result'];rows=result.get('results',[result])
             entry=next((x for x in rows if x.get('account_id')==aid),{})
             if not entry.get('courses'):
+                if data.get('cache_only'):return
                 self.failed(key,'课程目录未返回；请稍后重新读取，现有队列已保留。');return
             self.course_lists[aid]=[c['name'] for c in entry['courses'] if c.get('name') and c['name']!='课程已结束']
             if aid==self.selected():self.render_courses()
@@ -503,9 +578,19 @@ class Window(QMainWindow):
                 self.key.clear()
             self.model_status.setText(f"连接通过 · {data.get('latency_ms','—')} ms · {len(data['models'])} 个可选模型；选择后点击应用")
         elif key.startswith('浏览器状态:'):
-            aid=key.split(':',1)[1];self.browser_live[aid]=bool(data.get('running'))
+            aid=key.split(':',1)[1]
+            if data.get('_requested_at',float('inf'))<self.browser_changed_at.get(aid,0):return
+            self.browser_live[aid]=bool(data.get('running'))
+            if self.browser_live[aid]:
+                mode=data.get('browser_mode')
+                if mode in BROWSER_MODES:self.browser_modes[aid]=mode
             scene=('readonly_worker',aid,data.get('worker_failure_id') or data.get('generation'))
-            if data.get('worker_failed') and scene not in self.recoveries and not self.recovery_busy(aid):
+            if (data.get('worker_failed') and not requires_account_action(self.rows.get(aid,{}))
+                    and scene not in self.recoveries and not self.recovery_busy(aid)):
+                if self.application:
+                    self.schedule_recovery(aid,scene)
+                    self.update_actions()
+                    return
                 self.recoveries.add(scene)
                 if data.get('submit_attempted'):
                     self.submission_checks=getattr(self,'submission_checks',{});self.submission_checks[aid]=0
@@ -522,34 +607,48 @@ class Window(QMainWindow):
         elif key.startswith('关闭账号:'):
             aid=key.split(':',1)[1]
             if data.get('ok') is not True:self.failed(key,data.get('error_code','SUBMISSION_PENDING_KEEP_BROWSER'));return
-            self.browser_live[aid]=False;self.set_account_feedback(aid,aid+'：已暂停队列并关闭账号浏览器。');self.update_actions()
+            self.browser_live[aid]=False;self.browser_modes.pop(aid,None)
+            self.set_account_feedback(aid,aid+'：已暂停队列并关闭账号浏览器。');self.update_actions()
         elif key.startswith(('打开交互浏览器:','返回后台:','启动账号:','切换浏览器模式:')):
-            if data.get('error_code')=='ACCOUNT_STARTING':
-                aid=key.split(':',1)[1]
-                self.set_account_feedback(aid,'正在登录并启动独立浏览器，就绪后自动显示。')
+            operation,aid=key.split(':',1)
+            if operation=='打开交互浏览器' and data.get('error_code')=='ACCOUNT_STARTING':
+                self.browser_entry_started.setdefault(key,time.monotonic())
+                self.set_account_feedback(aid,'正在连接该账号浏览器，就绪后会自动打开窗口。')
                 QTimer.singleShot(2000,lambda:self.continue_browser_entry(key,aid))
+                self.update_actions()
                 return
+            self.browser_entry_started.pop(key,None)
             if data.get('ok') is False:
                 self.failed(key,data.get('error_code','WORKER_TOOL_FAILED'));return
-            if key.startswith('启动账号:') and data.get('status')=='starting':
-                self.set_account_feedback(key.split(':',1)[1],'账号进程正在启动，浏览器尚待确认；请等待实际状态。');self.poll();return
-            if data.get('ok'):
-                self.browser_live[key.split(':',1)[1]]=True;self.update_actions()
-                headless=key.startswith('返回后台:') or key.startswith('切换浏览器模式:') and data.get('browser_mode')=='headless'
-                self.banner.setText('已返回无头模式，继续课程队列' if headless else '已打开当前账号浏览器，课程仍自动继续；验证或考试现场按原守卫暂停。')
-                self.set_account_feedback(key.split(':',1)[1],key.split(':',1)[1]+'：'+('已返回无头模式，学习任务继续。' if headless else '已切换为有界面模式，学习任务继续。'))
+            if data.get('ok') is True:
+                mode=data.get('browser_mode') or ('headless' if operation=='返回后台' else 'minimized')
+                if mode=='headed':mode='minimized'
+                self.browser_live[aid]=True
+                if mode in BROWSER_MODES:self.browser_modes[aid]=mode
+                if operation=='切换浏览器模式':
+                    self.account_modes[aid]=mode
+                    self.browser_mode_drafts.pop(aid,None)
+                if data.get('window_error'):
+                    self.last_errors[key]=data['window_error']
+                    note='已切换为有头模式，窗口显示待确认。可再次点击“显示学习网页”。'
+                else:
+                    note={'打开交互浏览器':'已打开该账号浏览器窗口。','启动账号':'该账号浏览器已连接。'}.get(
+                        operation,'当前为'+BROWSER_MODES.get(mode,'已确认')+'模式。')
+                if data.get('course_automation_continues') is True and self.rows.get(aid,{}).get('status')=='running':
+                    note+='课程队列正在运行。'
             else:
-                errors={'SUBMISSION_PENDING_KEEP_BROWSER':'当前提交结果待确认，已保留浏览器；请完成回读后再切换。',
-                  'EXAM_ACTIVE_KEEP_BROWSER':'考试已经开始，已保留当前考试现场；请交卷并返回课程后再切换模式。',
-                  'BROWSER_HANDOFF_FAILED_ORIGINAL_PRESERVED':'窗口切换未完成，原浏览器和队列已保留。'}
-                text=errors.get(data.get('error_code'),'窗口暂未切换，请查看技术详情。')
-                self.banner.setText(text);QMessageBox.information(self,'浏览器现场已保留',text)
+                note='连接请求已受理，正在核验浏览器状态。'
+            self.set_account_feedback(aid,note)
+            if aid==self.selected():self.banner.setText(note)
+            self.browser_due[aid]=0
+            self.update_actions();self.poll()
         elif key.startswith('浏览器预览:'):
             aid=key.split(':',1)[1];view=self.browser_views.get(aid)
             if view and view[0].isVisible():
                 pix=QPixmap();pix.loadFromData(base64.b64decode(data['image_base64']))
                 view[1].setPixmap(pix.scaled(1100,760,Qt.AspectRatioMode.KeepAspectRatio,Qt.TransformationMode.SmoothTransformation))
-                view[0].setWindowTitle(f"{aid} · 实时页面预览 · {data.get('title','')}（原无头浏览器）")
+                view[0].setWindowTitle(f"{aid} · 网页只读预览")
+                view[2].setText(data.get('title') or '当前账号网页')
         elif key=='邮件状态':
             lines=[]
             for state in data:
@@ -568,6 +667,19 @@ class Window(QMainWindow):
         if self.model:self.usage.setText(f'模型调用 {self.model.calls} 次 · 已报告用量 {self.model.tokens} tokens')
     def failed(self,key,error):
         self.busy.discard(key)
+        self.browser_entry_started.pop(key,None)
+        if key.startswith('浏览器预览:'):
+            view=self.browser_views.get(key.split(':',1)[1])
+            if view and view[0].isVisible():view[2].setText('页面暂未读到，预览将重新刷新。')
+            return
+        if key.startswith(HOMEWORK_TASK):
+            self.homework.finish(key.removeprefix(HOMEWORK_TASK))
+            return
+        if key.startswith(('实时进度:','课程清单:')):
+            aid=key.split(':',1)[1]
+            if requires_account_action(self.rows.get(aid,{})):
+                self.last_errors.pop(key,None)
+                return
         if key.startswith(('考试预览:','考试审阅:','考试执行:')):
             aid=key.split(':',1)[1]
             if error in ('EXAM_PAGE_NOT_OPEN','VERIFICATION_REQUIRED','EXAM_RECOVERY_NEEDS_VERIFICATION') and aid in self.exam_intents:
@@ -580,7 +692,7 @@ class Window(QMainWindow):
             # Observation and submission failures share transport codes; use the
             # actual worker state instead of assuming that a write occurred.
             self.schedule_recovery(aid,('review_rpc_failure',aid,current.get('chapter_id'),error))
-        if key.startswith(('媒体采样 ','浏览器状态:')) and self.adapter:
+        if key.startswith(('媒体采样 ','浏览器状态:')) and self.adapter and not self.application:
             aid=key.replace(':',' ').split()[-1]
             current=(self.rows.get(aid) or {}).get('current') or {}
             self.schedule_recovery(aid,('read_failure',aid,current.get('chapter_id'),error))
@@ -589,12 +701,19 @@ class Window(QMainWindow):
         error=ERRORS.get(error,error)
         if key.startswith(('考试入口:','考试预览:','考试审阅:','考试执行:')):self.exam_info.setText(key+'：'+error)
         if key.startswith('启动队列:'):self.queue_hint.setText('启动失败：'+error)
-        if key.startswith(('启动账号:','打开交互浏览器:','返回后台:','切换浏览器模式:')):self.set_account_feedback(key.split(':',1)[1],key.split(':',1)[1]+'：'+error)
+        operation,_,aid=key.partition(':')
+        if operation in BROWSER_CHANGES:
+            self.set_account_feedback(aid,error)
         self.append_audit({'event':key,'error':error,'automatic_resubmit':False})
-        if key=='status':self.banner.setText('连接中断 · 保留现有账号进程，请检查服务；当前列表为旧采样')
+        if key=='status':
+            self.dashboard.show_connection(account=False)
+            self.banner.setText('账号状态同步中断 · 当前显示上次确认的记录，正在重连')
+        elif key=='后台服务':
+            self.dashboard.show_connection(service=False)
+            self.banner.setText('后台状态暂未同步 · 正在重连')
         elif key.startswith(('实时进度:','通知记录 ','clientstatus')):
             self.banner.setText('部分状态读取暂未成功，正在重新同步；不代表学习任务停止')
-        else:self.banner.setText(f'{key}: {error} · 详情见事件记录')
+        elif operation not in BROWSER_CHANGES or aid==self.selected():self.banner.setText(f'{key}: {error} · 详情见事件记录')
         self.update_actions()
     def auto_repair(self,aid):
         if self.application:return self.application.run(aid,"recover")
@@ -622,16 +741,74 @@ class Window(QMainWindow):
         self.account_feedback_records[account]=(message,time.monotonic())
         if account==self.selected():self.account_feedback.setText(message)
 
+    def browser_change_pending(self,aid):
+        return any(f'{operation}:{aid}' in self.busy or f'{operation}:{aid}' in self.browser_entry_started
+                   for operation in BROWSER_CHANGES)
+
+    def change_browser(self,operation,aid,work,note):
+        if self.browser_change_pending(aid):return
+        key=f'{operation}:{aid}'
+        self.browser_changed_at[aid]=time.monotonic()
+        self.last_errors.pop(key,None)
+        self.set_account_feedback(aid,note)
+        self.task(key,work)
+        self.update_actions()
+
+    def remember_browser_choice(self,index):
+        aid=self.selected()
+        if aid and index>=0:
+            self.browser_mode_drafts[aid]=self.queue_mode.itemData(index)
+            self.update_actions()
+
+    def target_browser_mode(self,aid,row):
+        mode=self.browser_mode_drafts.get(aid) or self.browser_modes.get(aid) or self.account_modes.get(aid) or row.get('browser_mode')
+        return mode if mode in BROWSER_MODES else 'headless'
+
+    def update_browser_controls(self,aid,row,active,busy):
+        live=self.browser_live.get(aid)
+        mode=self.browser_modes.get(aid)
+        with QSignalBlocker(self.queue_mode):
+            self.queue_mode.setCurrentIndex(self.queue_mode.findData(self.target_browser_mode(aid,row)))
+        verify=verification_required(row)
+        blocked=requires_account_action(row) or self.exam_operation_active(aid)
+        self.queue_mode.setEnabled(active and not busy and not blocked)
+        self.browser_mode_button.setEnabled(active and not busy and not blocked and live is True
+                                            and self.queue_mode.currentData()!=mode)
+        if verify:self.queue_browser_open.setText('打开验证入口' if row.get('worker_terminal') and not live else '打开验证')
+        else:self.queue_browser_open.setText('连接账号' if live is False else '显示学习网页')
+        self.queue_browser_open.setEnabled(active and not self.browser_change_pending(aid)
+                                           and (verify or not busy and not requires_account_action(row)))
+        self.queue_browser_preview.setEnabled(active and live is True and not busy)
+        current='当前：'+BROWSER_MODES[mode] if live and mode in BROWSER_MODES else (
+            '浏览器尚未连接' if live is False else '正在确认浏览器状态')
+        if not active:current='选择账号后查看浏览器状态'
+        elif verify:current+=' · 等待本人验证'
+        elif busy:current+=' · 正在处理浏览器或账号操作'
+        elif live is False:current+=' · 新连接将使用所选模式'
+        error=self.last_errors.get('切换浏览器模式:'+str(aid))
+        if error and not verify:current+='\n'+ERRORS.get(error,error)
+        self.queue_browser_status.setText(current)
+
     def update_actions(self):
-        active=bool(self.adapter and self.selected())
+        self.homework.refresh()
+        aid=self.selected();active=bool(self.adapter and aid)
         for b in self.account_actions:b.setEnabled(active)
-        account_busy=self.selected() in self.backend_jobs or any(k in self.busy for k in ('启动账号:'+str(self.selected()),'关闭账号:'+str(self.selected()),'打开交互浏览器:'+str(self.selected()),'返回后台:'+str(self.selected()),'切换浏览器模式:'+str(self.selected()),'只读恢复:'+str(self.selected()),'接续只读恢复:'+str(self.selected())))
-        self.account_toggle.setText(('处理中…' if account_busy else '停止并退出账号' if self.browser_live.get(self.selected()) else '连接账号'))
-        self.account_toggle.setEnabled(active and not account_busy)
+        row=self.rows.get(aid,{});current=row.get('current') or {}
+        account_busy=row.get('status')=='starting' or aid in self.backend_jobs or self.browser_change_pending(aid) or any(
+            prefix+str(aid) in self.busy for prefix in ('只读恢复:','接续只读恢复:'))
+        self.account_toggle.setText('处理中…' if account_busy else '打开验证' if verification_required(row)
+                                    else '停止并退出账号' if self.browser_live.get(aid) else '连接账号')
+        self.account_toggle.setEnabled(active and not account_busy
+                                       and (verification_required(row) or not requires_account_action(row)))
         for b in self.account_actions:
-            if b.text() in ('显示学习网页','隐藏网页，保留学习','应用浏览器模式'):b.setEnabled(active and not account_busy)
+            if b.text()=='显示学习网页':b.setEnabled(active and not account_busy)
+            if b.text()=='刷新课表':b.setEnabled(active and not requires_account_action(row) and '课程清单:'+str(aid) not in self.busy)
+            if b.text()=='切换为无头模式':b.setEnabled(active and not account_busy and self.browser_live.get(aid) is True
+                                                       and self.browser_modes.get(aid)=='minimized'
+                                                       and not requires_account_action(row))
+            if b.text()=='查看网页截图（只读）':b.setEnabled(active and not account_busy and self.browser_live.get(aid) is True)
         from dashboard import state_label
-        row=self.rows.get(self.selected(),{});current=row.get('current') or {}
+        self.update_browser_controls(aid,row,active,account_busy)
         records=getattr(self,'account_feedback_records',{})
         message,seen=records.get(self.selected(),('',0))
         sample=current.get('sample') or {}
@@ -642,14 +819,16 @@ class Window(QMainWindow):
             records.pop(self.selected(),None)
         self.account_feedback.setText(message or '当前账号的操作结果会显示在这里。')
         browser='已连接' if self.browser_live.get(self.selected()) else '未连接' if self.selected() in self.browser_live else '正在检查'
-        next_step=('请点击“显示学习网页”，完成本人验证后会接续。' if row.get('user_action_required') else
-            '正在学习：'+current.get('chapter','当前课程') if row.get('status') in ('running','awaiting_review') else
+        job=next((j for j in self.backend_snapshot.get('jobs',[]) if j.get('account_id')==self.selected()),None)
+        feedback=recovery_feedback(row,job)
+        next_step=('正在学习：'+current.get('chapter','当前课程') if row.get('status') in ('running','awaiting_review') else
             '所选课程已完成，可在高级工具查看完成明细。' if state_label(row)=='课程已完成' else
             '下一步：点击“选择课程”，勾选后开始学习。')
-        job=next((j for j in self.backend_snapshot.get('jobs',[]) if j.get('account_id')==self.selected()),None)
         review_phase=review_phase_caption(job,include_failed=row.get('status')=='awaiting_review')
-        if review_phase:next_step=review_phase
-        self.account_summary.setText(f'账号连接：{browser}  ·  课程状态：{state_label(row)}\n{next_step}' if active else '先添加本人账号，登录成功后选择课程。')
+        if feedback:next_step=feedback[1]
+        elif review_phase:next_step=review_phase
+        status=feedback[0] if feedback else state_label(row)
+        self.account_summary.setText(f'账号连接：{browser}  ·  课程状态：{status}\n{next_step}' if active else '先添加本人账号，登录成功后选择课程。')
         running=row.get('status') in ('running','awaiting_review','awaiting_verification')
         self.queue_toggle.setText('暂停学习' if running else '继续上次学习')
         self.queue_toggle.setEnabled(active and bool(current) and '队列操作:'+str(self.selected()) not in self.busy)
@@ -667,17 +846,56 @@ class Window(QMainWindow):
         return str(self.backend_jobs.get(a,{}).get('operation','')).startswith('exam_') or any(k+':'+str(a) in self.busy for k in ('考试执行','考试审阅','考试预览','考试入口'))
     def account_changed(self):
         self.render_courses();self.details();self.update_actions()
-        self.filter_audit()
-        if self.selected() in self.account_modes:self.queue_mode.setCurrentIndex(self.queue_mode.findData(self.account_modes[self.selected()]))
+        if self.nav.currentRow()==7:self.filter_audit()
         self.exam_info.setText('先进入所选账号的目标考试，再读取整卷。')
         self.exam_rows=[];self.exam_answers.setRowCount(0);self.exam_answer_detail.clear()
+        previous=self.exam_snapshots.get(self.selected())
+        if previous:
+            self.exam_progress(previous)
+        else:
+            self.exam_progress_bar.setValue(0);self.exam_progress_bar.setFormat('尚未读取试卷')
         self.dashboard.update_snapshot(self.rows,self.selected(),self.backend_snapshot)
     def select_dashboard_account(self,account):
         index=self.account_picker.findData(account)
         if index>=0:self.account_picker.setCurrentIndex(index)
         self.nav.setCurrentRow(1)
-        self.exam_progress_bar.setValue(0);self.exam_progress_bar.setFormat('尚未读取试卷')
         self.poll()
+    def open_dashboard_attention(self,account,action):
+        index=self.account_picker.findData(account)
+        if index<0 or not self.adapter:return
+        self.account_picker.setCurrentIndex(index)
+        if action=='verify':
+            self.nav.setCurrentRow(1)
+            self.open_verification(account)
+        elif action=='review':
+            self.nav.setCurrentRow(4)
+        elif action=='logs':
+            self.nav.setCurrentRow(7)
+            self.log_current.setChecked(True)
+            self.log_category.setCurrentText('全部记录')
+            self.filter_audit()
+    def open_verification(self, account):
+        row=self.rows.get(account,{})
+        if row.get('worker_terminal') and not self.browser_live.get(account):
+            from chaoxing_learning_mcp.client import LOGIN_PAGE
+            opened=QDesktopServices.openUrl(QUrl(LOGIN_PAGE))
+            self.set_account_feedback(account,
+                '已打开超星官方入口，用该账号登录后按平台提示验证。' if opened else '官方入口未打开，请检查默认浏览器。')
+        else:
+            self.show_account_browser(account)
+
+    def open_account_page(self):
+        aid=self.selected()
+        if not aid or not self.adapter:return
+        if verification_required(self.rows.get(aid,{})):self.open_verification(aid)
+        else:self.show_account_browser(aid)
+
+    def open_course_browser(self):
+        aid=self.selected()
+        if self.browser_live.get(aid) is False and not verification_required(self.rows.get(aid,{})):
+            self.start_account()
+        else:self.open_account_page()
+
     def table_selected(self):
         row=self.table.currentRow()
         if row>=0 and self.table.item(row,0):
@@ -736,71 +954,77 @@ class Window(QMainWindow):
         if a:self.task('队列操作:'+a,lambda:self.adapter.route(a,tool))
     def apply_browser_mode(self):
         aid=self.selected()
-        if not aid or not self.adapter:return
+        if (not aid or not self.adapter or self.browser_live.get(aid) is False
+            or requires_account_action(self.rows.get(aid,{})) or self.exam_operation_active(aid)):return
         requested=self.queue_mode.currentData()
+        if requested not in BROWSER_MODES:return
         def switch():
             status=self.adapter.route(aid,'browser_status')
             if not status.get('running'):raise ActionError('ACCOUNT_BROWSER_NOT_RUNNING')
             current=status.get('browser_mode') or ('headless' if status.get('headless') else 'minimized')
+            if current==requested:return {'ok':True,'browser_mode':current,'already_in_mode':True}
             if requested=='headless':
                 result=self.adapter.route(aid,'return_account_to_background')
             else:
                 result=self.adapter.route(aid,'open_account_browser')
-                if result.get('ok') is True:self.adapter.route(aid,'minimize_owned_window')
             if result.get('ok') is not True:raise ActionError(result.get('error_code','BROWSER_HANDOFF_FAILED_ORIGINAL_PRESERVED'))
-            self.account_modes[aid]=requested
-            return {**result,'browser_mode':requested,'previous_browser_mode':current}
-        self.task('切换浏览器模式:'+aid,switch)
-        self.set_account_feedback(aid,aid+'：正在安全切换浏览器模式并保留当前学习任务。')
-        self.update_actions()
+            return {**result,'browser_mode':result.get('browser_mode') or requested}
+        self.change_browser('切换浏览器模式',aid,switch,'正在切换当前账号的浏览器模式。')
     def toggle_learning(self):
         row=self.rows.get(self.selected(),{})
         self.queue_action('stop_learning_batch' if row.get('status') in ('running','awaiting_review','awaiting_verification') else 'resume_learning_batch')
     def show_browser(self):
         a=self.selected()
-        if not a:return
+        if a:self.show_account_browser(a)
+    def show_account_browser(self,a):
         if '审阅 '+a in self.busy:
             QMessageBox.information(self,'正在处理当前题目','请等本题提交和回读结束，再打开交互浏览器，避免中途替换答题现场。');return
-        self.task('打开交互浏览器:'+a,lambda:self.adapter.route(a,'open_account_browser'))
-        self.set_account_feedback(a,a+'：正在打开浏览器，等待实际结果。');self.update_actions()
+        self.change_browser('打开交互浏览器',a,lambda:self.adapter.route(a,'open_account_browser'),'正在打开该账号的浏览器窗口。')
     def start_account(self):
         a=self.selected()
-        if not a or not self.adapter:return
+        if not a or not self.adapter or requires_account_action(self.rows.get(a,{})):return
+        mode=self.target_browser_mode(a,self.rows.get(a,{}))
         def start():
-            result=self.adapter.call('start_account_workspace',{'account_id':a,'browser_mode':self.account_modes.get(a,'minimized')})
+            result=self.adapter.call('start_account_workspace',{'account_id':a,'browser_mode':mode})
             if result.get('status')=='reused':
-                return self.adapter.route(a,'open_account_browser')
+                status=self.adapter.route(a,'browser_status')
+                if status.get('running'):return {**status,'ok':True}
+                recovered=self.adapter.route(a,'open_account_browser',show_window=mode=='minimized')
+                if recovered.get('ok') is not True:return recovered
+                status=self.adapter.route(a,'browser_status')
+                return {**status,'ok':True} if status.get('running') else {'status':'starting'}
             return result
-        self.task('启动账号:'+a,start)
-        self.set_account_feedback(a,a+'：启动请求已发送，等待浏览器确认。');self.update_actions()
+        self.change_browser('启动账号',a,start,'连接请求已发送，等待浏览器确认。')
     def toggle_account(self):
         a=self.selected()
         if not a or not self.adapter:return
-        if self.browser_live.get(a):
-            self.task('关闭账号:'+a,lambda:self.adapter.route(a,'close_account_workspace'))
-            self.set_account_feedback(a,a+'：正在核验未完成考试及提交状态，再关闭浏览器。');self.update_actions()
+        if verification_required(self.rows.get(a,{})):self.open_verification(a)
+        elif self.browser_live.get(a):
+            self.change_browser('关闭账号',a,lambda:self.adapter.route(a,'close_account_workspace'),'正在核验考试与提交状态，再关闭浏览器。')
         else:self.start_account()
     def return_background(self):
         a=self.selected()
-        if a:self.task('返回后台:'+a,lambda:self.adapter.route(a,'return_account_to_background'))
+        if a and self.browser_live.get(a) and self.browser_modes.get(a)=='minimized' and not requires_account_action(self.rows.get(a,{})):
+            self.change_browser('返回后台',a,lambda:self.adapter.route(a,'return_account_to_background'),'正在切换为无头模式。')
     def preview_browser(self):
         a=self.selected()
-        if not a:return
-        if self.rows[a].get('status') in ('ready','login_required') and not self.rows[a].get('current'):
-            QMessageBox.information(self,'尚未启动课程浏览器','请先到“课程队列”勾选课程并启动；当前不会额外新建浏览器。');return
-        if self.rows[a].get('browser_mode')!='headless':
-            self.task('显示浏览器:'+a,lambda:self.adapter.route(a,'restore_owned_window'));return
+        if not a or not self.browser_live.get(a) or self.browser_change_pending(a):return
         old=self.browser_views.get(a)
         if old and old[0].isVisible():old[0].raise_();old[0].activateWindow();return
-        dialog=QDialog(self);dialog.resize(1140,830);box=QVBoxLayout(dialog)
-        box.addWidget(QLabel('原无头浏览器的实时只读页面 · 每2秒刷新 · 不重新登录、不重启学习。需要直接交互时，新账号可选择有窗口模式。'))
+        dialog=QDialog(self);dialog.setAttribute(Qt.WidgetAttribute.WA_DeleteOnClose)
+        dialog.setWindowTitle(f'{a} · 网页只读预览')
+        dialog.resize(min(1140,self.width()-48),min(830,self.height()-64));box=QVBoxLayout(dialog)
+        caption=QLabel('正在读取当前账号网页');box.addWidget(caption)
         image=QLabel('正在读取当前页面…');image.setAlignment(Qt.AlignmentFlag.AlignCenter)
         scroll=QScrollArea();scroll.setWidgetResizable(True);scroll.setWidget(image);box.addWidget(scroll)
         timer=QTimer(dialog)
         def refresh():
-            if dialog.isVisible():self.task('浏览器预览:'+a,lambda:self.adapter.route(a,'read_owned_browser_view'))
-        timer.timeout.connect(refresh);timer.start(2000);dialog.finished.connect(lambda:timer.stop())
-        self.browser_views[a]=(dialog,image);dialog.show();refresh()
+            if dialog.isVisible() and self.browser_live.get(a) and not self.browser_change_pending(a):
+                self.task('浏览器预览:'+a,lambda:self.adapter.route(a,'read_owned_browser_view'))
+        def close_preview():
+            timer.stop();self.browser_views.pop(a,None)
+        timer.timeout.connect(refresh);timer.start(2000);dialog.finished.connect(close_preview)
+        self.browser_views[a]=(dialog,image,caption);dialog.show();refresh()
     def open_selected_exam(self):
         a=self.selected();course=self.exam_course.currentText()
         if self.exam_operation_active(a):return
@@ -818,7 +1042,11 @@ class Window(QMainWindow):
         self.task('考试入口:'+aid,lambda:self.adapter.route(aid,'open_course_exam',course_name=course))
     def continue_browser_entry(self,key,aid):
         if self.exit_requested or key in self.busy:return
-        begun=self.__dict__.setdefault('browser_entry_started',{}).setdefault(key,time.monotonic())
+        begun=self.browser_entry_started.get(key)
+        if begun is None:return
+        row=self.rows.get(aid,{})
+        if verification_required(row) and row.get('worker_terminal') and not self.browser_live.get(aid):
+            self.failed(key,'VERIFICATION_REQUIRED');return
         if time.monotonic()-begun>90:self.failed(key,'ACCOUNT_STARTUP_TIMEOUT');return
         self.task(key,lambda:self.adapter.route(aid,'open_account_browser'))
     def preview_exam(self):
@@ -851,7 +1079,9 @@ class Window(QMainWindow):
             self.exam_intents.pop(a,None)
             self.task('停止考试脚本:'+a,lambda:self.exams.stop(a))
     def exam_progress(self,data):
-        if data.get('account_id')==self.selected():
+        account=data.get('account_id')
+        if account:self.exam_snapshots[account]=data
+        if account and account==self.selected():
             if (data.get('run_id') and self.exam_run_ids.get(self.selected())!=data['run_id']
                     and data.get('state') not in ('submitted','graded')):
                 self.exam_run_ids[self.selected()]=data['run_id']
@@ -883,6 +1113,9 @@ class Window(QMainWindow):
             job=next((j for j in self.backend_snapshot.get('jobs',[]) if j.get('account_id')==self.selected() and j.get('operation','').startswith('exam_')),None)
             same_run=job and (not data.get('run_id') or data['run_id']==job.get('progress',{}).get('run_id'))
             if same_run and job.get('state')=='failed':state='处理失败，已保留暂存答案 · '+str(job.get('error',''))
+            elif same_run and (job.get('result') or {}).get('status')=='review_pending':
+                pending=job['result'].get('pending_question_numbers',[])
+                state='待复核题号 '+ '、'.join(map(str,pending))
             elif same_run and job.get('state')=='running' or '考试执行:'+str(self.selected()) in self.busy:
                 state=getattr(self,'exam_phases',{}).get(self.selected(),state)
             next_number=data.get('next_question_number')
@@ -1002,7 +1235,8 @@ class Window(QMainWindow):
         self.timer.stop()
         if self.application:self.application.closed.set()
         # Closing the UI does not stop or kill the backend/browser workers.
-        self.pool.shutdown(wait=False,cancel_futures=True);event.accept()
+        self.pool.shutdown(wait=False,cancel_futures=True)
+        self.status_pool.shutdown(wait=False,cancel_futures=True);event.accept()
 
 def main():
     adapter=None;pairing={}

@@ -152,7 +152,7 @@ def start_parallel_learning_batches(accounts:list[dict], browser_mode:str='headl
     global _active,_thread,_mode,_local_account,_records,_folder,_rate
     from . import course_tasks as tasks,course_direct as direct,batch_runner
     if browser_mode not in ('headless','minimized'):raise ValueError('Invalid browser mode')
-    if rate not in (1,1.25,2):raise ValueError('Rate must be 1, 1.25 or 2')
+    if rate not in (1,1.25,1.5,2):raise ValueError('Rate must be 1, 1.25, 1.5 or 2')
     if not accounts:raise ValueError('At least one account required')
     seen=set();users=set()
     for record in accounts:
@@ -200,9 +200,23 @@ def _store(account,state):
     with _lock:_states[account]=copy.deepcopy(state)
 
 
+def _block_pending_verification(account, *, worker_terminal=True):
+    if not getattr(account, 'verification_required', False):
+        return False
+    with _lock:
+        _states.setdefault(account.account_id, {}).update(
+            status='blocked', phase='preflight', error_code='VERIFICATION_REQUIRED',
+            attention='Complete the platform verification for this account',
+            attention_owner='user', user_action_required=True, worker_terminal=worker_terminal,
+        )
+    return True
+
+
 async def _local(record,path,rate):
-    from . import batch_runner
+    from . import batch_runner, course_tasks
     aid=record['account_id']
+    if _block_pending_verification(course_tasks._accounts.get(aid), worker_terminal=False):
+        return
     try:
         await asyncio.to_thread(batch_runner.start_learning_batch, [record], str(path), rate)
         failures = 0
@@ -250,6 +264,8 @@ async def _remote(record,path,rate):
     from mcp_types import REQUEST_TIMEOUT
     from . import course_tasks as tasks,smtp_notifications as mail
     aid=record['account_id'];account=tasks._accounts[aid]
+    if _block_pending_verification(account):
+        return
     phase='initializing'
     last_tool=''
     mode=record.get('_browser_mode',_mode)
@@ -278,8 +294,13 @@ async def _remote(record,path,rate):
                     cfg=mail._resolved_config(aid)
                     fields={'account_id':aid,'username':account.username,'password':account.password}
                     setup={'accounts':[fields],'browser_mode':mode}
+                    from .client import PlatformVerificationRequired
                     from .session_handoff import snapshot
-                    handoff=snapshot(account)
+                    try:
+                        handoff=snapshot(account)
+                    except PlatformVerificationRequired:
+                        _block_pending_verification(account)
+                        return
                     if handoff:setup['session_handoff']=handoff
                     if cfg:
                         fields['notify_email']=cfg['recipient']
@@ -389,7 +410,8 @@ def start_account_workspace(account_id:str,browser_mode:str='minimized') -> dict
             return {'account_id':account_id,'status':'reused','browser_started':False}
         if account_id in _records:
             if _states.get(account_id,{}).get('worker_terminal'):
-                retry_parallel_account(account_id,browser_only=True,browser_mode=browser_mode)
+                result=retry_parallel_account(account_id,browser_only=True,browser_mode=browser_mode)
+                return {'account_id':account_id,'browser_started':False,**result}
             return {'account_id':account_id,'status':'starting','browser_started':False}
         if any(other!=account_id and other in tasks._accounts and tasks._accounts[other].username==tasks._accounts[account_id].username for other in _records):
             raise ValueError('Same learning account already has a workspace')
@@ -415,7 +437,7 @@ def add_parallel_learning_accounts(accounts:list[dict], browser_mode:str='headle
     global _active
     from . import course_tasks as tasks
     if not accounts: raise ValueError('At least one account required')
-    if browser_mode not in ('headless','minimized') or rate not in (1,1.25,2):
+    if browser_mode not in ('headless','minimized') or rate not in (1,1.25,1.5,2):
         raise ValueError('Invalid browser mode or rate')
     results=[];new=[];seen=set();users=set()
     with _lock:
@@ -626,11 +648,15 @@ def recover_terminal_media_account(account_id:str, expected_course_id:str, expec
 
 def retry_parallel_account(account_id:str, courses:list|None=None, browser_only:bool=False, browser_mode:str|None=None) -> dict:
     """Recover a terminated startup worker or an orderly fully completed course worker."""
+    from . import course_tasks
     with _lock:
         if account_id not in _records:
             return {'ok':False,'account_id':account_id,'error_code':'ACCOUNT_NOT_REGISTERED',
                     'next_action':'add_parallel_learning_accounts','existing_accounts_unchanged':True}
         state=_states.get(account_id,{})
+        if account_id not in _sessions and state.get('error_code') == 'VERIFICATION_REQUIRED':
+            if _block_pending_verification(course_tasks._accounts.get(account_id)):
+                return {**_states[account_id], 'account_id': account_id, 'ok': False}
         if any(state.get(flag) for flag in ('unknown_submission','submit_attempted','pending_review')):
             raise ValueError('Resolve pending review or submission before recovery')
         finished=state.get('status')=='completed' and not state.get('unknown_submission') and not state.get('review_required') and bool(state.get('accounts')) and not state.get('current') and all(
@@ -777,7 +803,7 @@ def _retire_graded_worker(account_id,identity,ids,grading,diagnostic):
 def set_parallel_playback_rate(rate:float=1.25) -> dict:
     """Apply the user's requested rate to each connected account, retaining separate results."""
     global _rate
-    if rate not in (1,1.25,2):raise ValueError('Rate must be 1, 1.25 or 2')
+    if rate not in (1,1.25,1.5,2):raise ValueError('Rate must be 1, 1.25, 1.5 or 2')
     from concurrent.futures import ThreadPoolExecutor
 
     def apply_rate(aid):

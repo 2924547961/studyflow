@@ -92,6 +92,7 @@ class ExamRun:
 
     def progress(self) -> dict[str, Any]:
         return {'run_id': self.run_id, 'state': self.state, 'saved_count': len(self.saved),
+                'saved_question_ids': list(self.saved),
                 'total': self.total, 'error': self.error, 'final_submitted': self.state in ('submitted','graded'),
                 'accuracy': None}
 
@@ -279,6 +280,88 @@ class SequentialExam:
         actual = saved['questions'][0]
         if any(actual[k] != expected[k] for k in ('question_id','fingerprint')) or actual['saved_answer'] != answer:
             raise RuntimeError('Independent saved answer mismatch')
+
+    def defer_blank_question(self, before: dict[str, Any], check_gates) -> dict[str, Any]:
+        """Advance once through the normal Next control, leaving the unreviewed question blank."""
+        before_question = before['questions'][0]
+        index = before['state']['start']
+        if before['state'].get('allowAnswerBack') != '1' or not index.isdigit():
+            return {'progress':self.run.progress(), 'reason':'back_navigation_unconfirmed'}
+        if before_question['saved_answer'] or before_question['question_id'] in self.run.saved:
+            return {'progress':self.run.progress(), 'reason':'question_already_answered'}
+        after_check = self.read()
+        if after_check['question_token'] != before['question_token']:
+            return {'progress':self.run.progress(), 'reason':'question_changed'}
+        if after_check['questions'][0]['saved_answer']:
+            return {'progress':self.run.progress(), 'reason':'question_already_answered'}
+        self._assert_selected(before_question, '')
+        check_gates(self.page)
+        control = self.page.get_by_role('link', name='下一题', exact=True)
+        if control.count() != 1 or not control.is_visible():
+            return {'progress':self.run.progress(), 'reason':'next_control_unavailable'}
+        self.run.state = 'saving'
+        try:
+            control.click(timeout=5000)
+            self.page.wait_for_function(
+                '''previous => {
+                    const rows = document.querySelectorAll('.singleQuesId[data]');
+                    return rows.length === 1 && rows[0].getAttribute('data') !== previous;
+                }''', arg=before_question['question_id'], timeout=6000)
+            check_gates(self.page)
+            after = self.read()
+            if after['state']['start'] != str(int(index) + 1):
+                raise ValueError('unexpected destination after moving past a blank question')
+        except Exception:
+            self.run.state = 'needs_attention'
+            self.run.error = 'UNANSWERED_NAVIGATION_OUTCOME_UNKNOWN'
+            return {'progress':self.run.progress(), 'reason':'readback_required'}
+        self.run.state = 'ready'
+        return {'progress':self.run.progress(), 'current':after, 'reason':'unreviewed_question_deferred',
+                'deferred_number':int(index)+1, 'answer_saved':False}
+
+    def open_numbered_question(self, number: int, inventory: dict[str, Any], check_gates) -> dict[str, Any]:
+        """Use the visible answer card after checking that the current editor has no unsaved changes."""
+        if self.run.state in ('saving', 'needs_attention'):
+            return {'progress':self.run.progress(), 'reason':'readback_required'}
+        questions = inventory.get('questions', [])
+        if not inventory.get('all_questions_loaded') or not 1 <= number <= len(questions):
+            return {'progress':self.run.progress(), 'reason':'number_not_confirmed_in_preview'}
+        check_gates(self.page)
+        current = self.read()
+        if current['identity'] != inventory.get('identity'):
+            raise ValueError('Recorded preview belongs to a different exam')
+        if current['state'].get('allowAnswerBack') != '1':
+            return {'progress':self.run.progress(), 'reason':'back_navigation_unconfirmed'}
+        before = current['questions'][0]
+        expected = questions[number - 1]
+        if before['question_id'] == expected['question_id']:
+            return {'progress':self.run.progress(), 'current':current, 'reason':'already_on_question'}
+        self._assert_selected(before, before['saved_answer'])
+        button = self.page.locator('.topicNumber_list > li[data-asq][onclick^="getTheQuestionByStart"]')
+        button = button.filter(has_text=re.compile(rf'^\s*{number}\s*$'))
+        if button.count() != 1 or not button.is_visible():
+            return {'progress':self.run.progress(), 'reason':'numbered_control_unavailable'}
+        self.run.numbered_navigation = (current, expected, number)
+        self.run.state = 'saving'
+        try:
+            button.click(timeout=5000)
+            self.page.wait_for_function(
+                '''id => {
+                    const rows = document.querySelectorAll('.singleQuesId[data]');
+                    return rows.length === 1 && rows[0].getAttribute('data') === id;
+                }''', arg=expected['question_id'], timeout=8000)
+            check_gates(self.page)
+            moved = self.read()
+            if (moved['state']['start'] != str(number - 1)
+                    or moved['questions'][0]['fingerprint'] != expected['fingerprint']):
+                raise ValueError('numbered question did not match the preview')
+        except Exception:
+            self.run.state = 'needs_attention'
+            self.run.error = 'UNANSWERED_NAVIGATION_OUTCOME_UNKNOWN'
+            return {'progress':self.run.progress(), 'reason':'readback_required'}
+        self.run.state = 'ready'
+        self.run.numbered_navigation = None
+        return {'progress':self.run.progress(), 'current':moved, 'reason':'numbered_question_opened'}
 
     def step(self, token: str, answer: str, review: dict[str, Any]) -> dict[str, Any]:
         snap = self.read()

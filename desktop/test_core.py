@@ -90,6 +90,19 @@ class DesktopTests(unittest.TestCase):
         a.session.post.reset_mock();a.session.post.side_effect=requests.ConnectionError()
         with self.assertRaises(ActionError):a.route('a','answer_video_question',answer='A')
         self.assertEqual(a.session.post.call_count,1)
+    def test_cached_catalog_and_exam_reads_use_short_timeout_without_replaying_a_live_read(self):
+        import requests
+        a=StudyFlowAdapter(1234,'private');a.session=Mock()
+        a.session.post.side_effect=requests.ConnectionError()
+        for tool,args in [('list_courses',{'cached_only':True}),('owned_exam_finish_status',{'refresh':False})]:
+            a.session.post.reset_mock()
+            with self.subTest(tool=tool),self.assertRaisesRegex(ActionError,'STATUS_CONNECTION_RETRY_PENDING'):
+                a.route('fixture',tool,**args)
+            self.assertEqual([call.kwargs['timeout'] for call in a.session.post.call_args_list],[(3,15),(3,15)])
+        a.session.post.reset_mock()
+        with self.assertRaisesRegex(ActionError,'CONNECTION_OR_RESULT_UNKNOWN'):
+            a.route('fixture','owned_exam_finish_status',refresh=True)
+        self.assertEqual(a.session.post.call_count,1)
     def test_http_sessions_are_isolated_per_thread(self):
         import threading
         a=StudyFlowAdapter(1234,'private');main=a.session;seen=[]
@@ -223,20 +236,15 @@ class DesktopTests(unittest.TestCase):
         fake=SimpleNamespace(busy={'审阅 acc4'},last_errors={'审阅 acc4':'old'},failed=Mock(),append_audit=Mock())
         Window.done(fake,'审阅 acc4',{'correct':False,'confirmed':False})
         fake.failed.assert_called_once_with('审阅 acc4','VIDEO_ANSWER_PLATFORM_REJECTED_REVIEW_REQUIRED')
-    def test_uncertain_quiz_can_read_lesson_without_replaying(self):
-        a=Adapter();original=a.route;reads=[{'available':False},{'available':True,
-            'source':'https://example.com/lesson','tracks':[{'cues':[{'start':1,'end':2,'text':'actual lesson'}]}]}]
-        def route(account,tool,**args):
-            a.calls.append((account,tool,args))
-            if tool=='read_owned_video_captions':return reads.pop(0)
-            if tool=='inspect_current_task':return {'cards':[{'text':'1视频','selector':'#video'}]}
-            if tool=='observe_chapter_quiz':return a.obs
-            return {}
-        a.route=route
+    def test_uncertain_quiz_reads_cached_lesson_without_navigating(self):
+        a=Adapter()
+        cached={'available':True,'from_same_chapter_cache':True,
+            'source':'https://example.com/lesson','tracks':[{'cues':[{'start':1,'end':2,'text':'actual lesson'}]}]}
+        a.route=Mock(return_value=cached)
         obs,text=ReviewCoordinator(a).evidence('a',a.obs,False,expanded=True)
+        self.assertIs(obs,a.obs)
         self.assertIn('actual lesson',text)
-        self.assertIn('open_chapter_quiz',[t for _,t,_ in a.calls])
-        self.assertNotIn('control_owned_video',[t for _,t,_ in a.calls])
+        a.route.assert_called_once_with('a','read_owned_video_captions',quiz_observation_id='fresh')
     def test_cache_bypasses_model_and_resumes(self):
         a=Adapter();m=Mock();result=ReviewCoordinator(a).review('a','chapter_quiz',m)
         self.assertTrue(result['confirmed']);m.review.assert_not_called()
@@ -258,7 +266,7 @@ class DesktopTests(unittest.TestCase):
     def test_uncertain_model_never_submits(self):
         a=Adapter();a.obs['verified_answer_lookup']={};m=Mock();m.review.side_effect=ActionError('NEEDS_EVIDENCE_OR_REVIEW')
         with self.assertRaises(ActionError):ReviewCoordinator(a).review('a','chapter_quiz',m,'lesson')
-        self.assertEqual([x[1] for x in a.calls],['observe_chapter_quiz','read_owned_video_captions','inspect_current_task'])
+        self.assertEqual([x[1] for x in a.calls],['observe_chapter_quiz','read_owned_video_captions'])
     def test_payload_excludes_secrets(self):
         obs=copy.deepcopy(OBS);obs.update(password='SECRET',cookies='COOKIE',page_url='SIGNED',username='USER')
         self.assertNotIn('SECRET',str(question_payload(obs)))

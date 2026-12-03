@@ -188,3 +188,44 @@ def test_checkpoint_io_failure_keeps_live_queue_and_retries_atomically(monkeypat
     b._save()
     assert 'checkpoint_error_type' not in b._snapshot
     assert 'running' in target.read_text(encoding='utf-8')
+
+
+@pytest.mark.parametrize('change', [
+    {'user_action_required':True},
+    {'error_code':'VERIFICATION_REQUIRED'},
+    {'status':'awaiting_verification'},
+])
+def test_manual_gate_cancels_scheduled_retry_and_other_account_still_recovers(change):
+    service=ApplicationService(Mock());service.cache_only=True;service.auto_review=True;service.start=Mock()
+    service.jobs['old']={'account_id':'a','operation':'review','state':'failed',
+        'error':'MODEL_TRANSPORT_RETRYABLE','finished_at':0,
+        'automatic_retry':{'state':'scheduled','due_at':1,'attempts':0,'limit':3}}
+    service.tick({'accounts':[row(**change),row('b')]})
+    assert [call.args[0] for call in service.start.call_args_list]==['b']
+    assert service.jobs['old']['automatic_retry']['state']=='cancelled'
+
+
+def test_deferred_readback_has_budget_with_no_submit_or_new_attempt_for_same_fault():
+    service=ApplicationService(Mock());service.start=Mock()
+    original={'account_id':'a','operation':'recover','state':'completed','finished_at':0,
+              'result':{'recovery_kind':'submission_readback','deferred':True}}
+    service.jobs['original']=original
+    for _ in range(10):
+        service.tick({'accounts':[row()]})
+    assert 0 < service.start.call_count < 10
+    assert all(call.args[:2] in (('a','recover'),) for call in service.start.call_args_list)
+    assert original['automatic_retry']['state']=='exhausted'
+
+
+def test_scheduled_retry_cannot_target_the_next_chapter():
+    service=ApplicationService(Mock());service.start=Mock();service.cache_only=True;service.auto_review=True
+    service.jobs['old']={'account_id':'a','operation':'review','state':'failed',
+        'error':'MODEL_TRANSPORT_RETRYABLE','finished_at':100}
+    with patch('chaoxing_learning_mcp.application_service.time.time',return_value=101):
+        service.tick({'accounts':[row(status='awaiting_review',attention='chapter_quiz')]})
+    with patch('chaoxing_learning_mcp.application_service.time.time',return_value=110):
+        service.tick({'accounts':[row(status='awaiting_review',attention='video_question',
+            current={'course_id':'c','chapter_id':'new-chapter'})]})
+    assert service.jobs['old']['automatic_retry']['state']=='cancelled'
+    service.start.assert_called_once_with('a','review',{'attention':'video_question','evidence':'',
+        'attached':None,'cache_only':True})

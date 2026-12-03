@@ -11,6 +11,85 @@ from theme import STYLE
 
 
 class UITests(unittest.TestCase):
+    def test_manual_verification_is_visible_and_opens_only_its_own_account(self):
+        w=Window();w.timer.stop();w.adapter=Mock();w.task=Mock()
+        w.done('status',{'accounts':[{'account_id':'blocked','status':'blocked',
+            'error_code':'VERIFICATION_REQUIRED','current':{}},
+            {'account_id':'other','status':'running','current':{}}]})
+        self.assertIn('本人验证',w.table.item(0,1).text())
+        self.assertEqual(w.dashboard.metrics[3].text(),'1')
+        self.assertEqual(w.dashboard.focus_action.text(),'打开验证网页')
+        w.open_dashboard_attention('blocked','verify')
+        callback=w.task.call_args.args[1]
+        callback()
+        w.adapter.route.assert_called_with('blocked','open_account_browser')
+        w.close()
+
+    def test_each_verification_row_opens_its_own_page_and_terminal_gate_uses_official_entry(self):
+        from unittest.mock import patch
+        from chaoxing_learning_mcp.client import LOGIN_PAGE
+        w=Window();w.timer.stop();w.adapter=Mock();w.task=Mock()
+        rows=[
+            {'account_id':'first','status':'running','current':{}},
+            {'account_id':'owned','status':'awaiting_verification','current':{}},
+            {'account_id':'terminal','status':'blocked','error_code':'VERIFICATION_REQUIRED',
+             'worker_terminal':True,'current':{}},
+        ]
+        w.done('status',{'accounts':rows})
+        self.assertTrue(w.dashboard.strips['first'].action.isHidden())
+        self.assertFalse(w.dashboard.strips['owned'].action.isHidden())
+        w.dashboard.strips['owned'].action.click()
+        self.assertEqual(w.selected(),'owned')
+        self.assertEqual(w.task.call_args.args[0],'打开交互浏览器:owned')
+        w.task.call_args.args[1]()
+        w.adapter.route.assert_called_with('owned','open_account_browser')
+        with patch('app.QDesktopServices.openUrl', return_value=True) as open_url:
+            w.dashboard.strips['terminal'].action.click()
+            self.assertEqual(w.selected(),'terminal')
+            self.assertEqual(open_url.call_args.args[0].toString(),LOGIN_PAGE)
+        self.assertIn('官方入口',w.account_feedback.text())
+        w.task.reset_mock();w.poll()
+        names=[call.args[0] for call in w.task.call_args_list]
+        for aid in ('owned','terminal'):
+            self.assertNotIn('课程清单:'+aid,names)
+            self.assertNotIn('实时进度:'+aid,names)
+        w.close()
+
+    def test_backend_restart_resets_cursor_and_old_accounts_remain_visible_while_unreachable(self):
+        w=Window();w.timer.stop();w.adapter=Mock();w.application=Mock();w.task=Mock()
+        w.done('status',{'accounts':[{'account_id':'fixture','status':'ready','current':{}}]})
+        w.done('后台服务',{'backend_pid':10,'event_cursor':100,'jobs':[]})
+        w.failed('status','STATUS_CONNECTION_RETRY_PENDING')
+        w.failed('后台服务','STATUS_CONNECTION_RETRY_PENDING')
+        self.assertIn('上次记录',w.dashboard.stamp.text())
+        self.assertIn('待重新同步',w.dashboard.backend.text())
+        self.assertEqual(w.table.rowCount(),1)
+        w.done('status',{'accounts':[{'account_id':'fixture','status':'ready','current':{}}]})
+        w.done('后台服务',{'backend_pid':20,'event_cursor':3,'jobs':[]})
+        self.assertEqual(w.backend_cursor,0)
+        self.assertEqual(w.dashboard.backend.text(),'后台已连接')
+        self.assertTrue(w.dashboard.sync_action.isHidden())
+        w.close()
+
+    def test_modern_desktop_defers_periodic_fault_retries_to_background_supervisor(self):
+        w=Window();w.timer.stop();w.adapter=Mock();w.application=Mock();w.task=Mock()
+        w.done('status',{'accounts':[{'account_id':'fixture','status':'blocked','current':{},
+            'error_code':'BROWSER_ACTION_TIMEOUT'}]})
+        self.assertFalse(any(call.args[0]=='自动故障处理:fixture' for call in w.task.call_args_list))
+        w.close()
+
+    def test_switching_accounts_keeps_independent_exam_counts(self):
+        w=Window();w.timer.stop();w.task=Mock()
+        w.done('status',{'accounts':[{'account_id':aid,'status':'ready','current':{}}
+            for aid in ('first','second')]})
+        for aid,saved in [('first',11),('second',27)]:
+            w.exam_progress({'account_id':aid,'total':85,'saved_count':saved,'state':'ready'})
+        w.select_dashboard_account('second')
+        self.assertEqual(w.exam_progress_bar.value(),27)
+        w.select_dashboard_account('first')
+        self.assertEqual(w.exam_progress_bar.value(),11)
+        w.close()
+
     def test_task_transition_clears_obsolete_media_and_old_poll_cannot_restore_it(self):
         import copy,time
         w=Window();w.timer.stop();w.task=Mock()
@@ -272,6 +351,7 @@ class UITests(unittest.TestCase):
         w.nav.setCurrentRow(2);w.resize(1100,760);w.show();self.app.processEvents()
         self.assertFalse(w.exam_auto.isChecked())
         self.assertEqual(w.exam_threshold.value(),40)
+        w.nav.setCurrentRow(7)
         w.log_current.setChecked(False)
         w.append_audit({'account':'acc4','event':'模型审阅完成','proposal':{'answers':['B'],'reviews':[{'basis':'课程原文'}]},'password':'DO_NOT_LOG'})
         self.assertIn('acc4',w.log.toPlainText());self.assertNotIn('DO_NOT_LOG',w.log.toPlainText())
@@ -291,6 +371,7 @@ class UITests(unittest.TestCase):
 
     def test_default_log_hides_running_noise_and_shows_completion_and_mail(self):
         w=Window();w.timer.stop();w.task=Mock()
+        w.nav.setCurrentRow(7)
         for _ in range(5):w.append_audit({'event':'队列状态','result':{'status':'running'}})
         self.assertEqual(w.log.toPlainText(),'')
         w.append_audit({'event':'课程已完成','course':'课程甲'})

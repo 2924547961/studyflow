@@ -314,14 +314,27 @@ def test_verification_pass_resumes_without_stale_user_attention(monkeypatch):
 
 
 def test_existing_queue_thread_dispatch_clears_verified_attention(monkeypatch):
+    from chaoxing_learning_mcp import smtp_notifications
     b._state.update(status='running',error_code='VERIFICATION_REQUIRED',
                     attention='Current account verification',attention_owner='user',user_action_required=True)
-    d._state['video_watch']={'status':'playing'}
+    d._state.update(account_id='one',video_watch={'status':'playing'})
+    monkeypatch.setattr(smtp_notifications,'_events',{'one':{'status':'verification_passed','active':False}})
     monkeypatch.setattr(b,'_step_impl',Mock())
     monkeypatch.setattr(b,'_save',Mock())
     b._step()
     assert not b._state['user_action_required'] and b._state['attention_owner']=='script'
     assert 'error_code' not in b._state and 'attention' not in b._state
+
+
+def test_existing_queue_thread_keeps_verification_gate_without_receipt(monkeypatch):
+    from chaoxing_learning_mcp import smtp_notifications
+    b._state.update(status='running',error_code='VERIFICATION_REQUIRED',
+                    attention='Current account verification',attention_owner='user',user_action_required=True)
+    d._state.update(account_id='one',video_watch={'status':'playing'})
+    monkeypatch.setattr(smtp_notifications,'_events',{})
+    monkeypatch.setattr(b,'_step_impl',Mock())
+    b._step()
+    assert b._state['user_action_required'] and b._state['error_code']=='VERIFICATION_REQUIRED'
 
 
 def test_verified_attention_clears_even_when_video_just_ended(monkeypatch):
@@ -680,6 +693,33 @@ def test_all_batch_rate_defaults_are_125():
     import inspect
     for fn in (tasks.setup_learning_accounts,b.start_learning_batch,p.start_parallel_learning_batches,b.set_learning_batch_rate):
         assert inspect.signature(fn).parameters['rate'].default==1.25
+
+
+@pytest.mark.parametrize('result,applied,pending,preference,blocks',[
+    ({'effective_rate':1.5,'playback_verified':True,'sample':{'playback_rate':1.5}},True,False,1.5,False),
+    ({'effective_rate':1.5,'playback_verified':False,'sample':{'playback_rate':1.5}},False,True,1.5,False),
+    ({'status':'rate_not_applied','playback_continues':True,'sample':{'playback_rate':1.25}},False,False,1.25,False),
+    ({'status':'rate_not_applied','playback_continues':False,'sample':{'playback_rate':1.25}},False,False,1.25,True),
+])
+def test_batch_rate_change_requires_playback_evidence_and_keeps_healthy_playback(
+        monkeypatch,result,applied,pending,preference,blocks):
+    monkeypatch.setattr(b,'_state',{'requested_rate':1.25})
+    monkeypatch.setattr(b,'_rate',1.25)
+    monkeypatch.setattr(d,'_state',{'video_watch':{'enabled':True,'status':'playing'}})
+    monkeypatch.setattr(d,'control_owned_video',Mock(return_value=result))
+    attention=Mock()
+    monkeypatch.setattr(b,'_attention',attention)
+    monkeypatch.setattr(b,'_save',Mock())
+
+    observed=b.set_learning_batch_rate(1.5)
+
+    assert observed['actual_rate']==result['sample']['playback_rate']
+    assert observed['applied'] is applied and observed['verification_pending'] is pending
+    assert b._rate==b._state['requested_rate']==preference
+    if blocks:
+        attention.assert_called_once_with('blocked','REQUESTED_PLAYBACK_RATE_NOT_APPLIED')
+    else:
+        attention.assert_not_called()
 
 
 def test_deferred_only_course_continues_later_authorized_course(monkeypatch):

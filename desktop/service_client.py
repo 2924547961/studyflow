@@ -44,12 +44,21 @@ class ApplicationClient:
             job=self.call('start',**args)
         return self.follow(job,progress)
     def follow(self,job,progress=lambda _:None):
+        retry_delays=(2,5,10)
         while True:
             if job.get('progress'):progress(job['progress'])
             if job['state']=='completed':return job.get('result') or {}
             if job['state']=='failed':raise ActionError(job.get('error') or 'APPLICATION_JOB_FAILED')
-            if self.closed.wait(2):return {'status':'detached','backend_continues':True}
-            job=self.call('job',job_id=job['id'])
+            for attempt in range(len(retry_delays)+1):
+                delay=2 if attempt==0 else retry_delays[attempt-1]
+                if self.closed.wait(delay):return {'status':'detached','backend_continues':True}
+                try:
+                    job=self.call('job',job_id=job['id'])
+                    break
+                except ActionError as exc:
+                    if (str(exc) not in ('CONNECTION_OR_RESULT_UNKNOWN','STATUS_CONNECTION_RETRY_PENDING')
+                            or attempt==len(retry_delays)):
+                        raise
     def review(self,account,attention,model=None,evidence=''):
         return self.run(account,'review',{'attention':attention,'evidence':evidence,
             'cache_only':model is None,'model_revision':getattr(model,'revision',None)})

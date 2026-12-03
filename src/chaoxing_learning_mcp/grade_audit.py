@@ -6,6 +6,28 @@ from .client import _response_text
 
 _observed = globals().get('_observed',{})
 
+def homework_navigation(soup, base_url):
+    """Resolve only the enrolled student's visible homework navigation."""
+    fields = {tag['id']: tag.get('value', '') for tag in soup.select('input[id]')}
+    required = ('courseid', 'clazzid', 'cpi', 't', 'enc', 'workEnc')
+    if not all(fields.get(key) for key in required):
+        return None
+    for item in soup.select('.nav-content li[dataname="zy"]'):
+        link = item.select_one('a[data-url]')
+        if not link:
+            continue
+        target = urljoin(base_url, link['data-url'])
+        parsed = urlparse(target)
+        if (parsed.scheme != 'https' or not (parsed.hostname or '').endswith('.chaoxing.com')
+                or parsed.path not in ('/mooc2/work/list', '/mooc-ans/mooc2/work/list')):
+            continue
+        params = {'courseId': fields['courseid'], 'classId': fields['clazzid'], 'cpi': fields['cpi'],
+                  'ut': 's', 't': fields['t'], 'stuenc': fields['enc'], 'enc': fields['workEnc']}
+        if item.get('ismicronodeurl') and fields.get('microTopicId'):
+            params['topicId'] = fields['microTopicId']
+        return parsed._replace(query=urlencode({**parse_qs(parsed.query), **params}, doseq=True)).geturl()
+    return None
+
 def inspect(account, course_url, page_url=''):
     enrolled=account.list_courses().get('courses',[])
     if not any(c.get('url')==course_url for c in enrolled):
@@ -38,6 +60,10 @@ def inspect(account, course_url, page_url=''):
     links=[]
     # Match the observed course-stu.js navigation for work and study records.
     fields={tag.get('id'):tag.get('value','') for tag in soup.select('input[id]')}
+    work_url = homework_navigation(soup, response.url)
+    if work_url:
+        allowed.add(work_url)
+        links.append({'text':'作业','url':work_url,'kind':'resolved_course_navigation'})
     if urlparse(response.url).path=='/chapter-exam/s/index' and all(fields.get(k) for k in ('enc-courseId','enc-clazzId','enc-cpi')):
         params={'courseid':fields['enc-courseId'],'clazzid':fields['enc-clazzId'],'cpi':fields['enc-cpi'],
                 'ut':'s','pEnc':fields.get('pEnc',''),'page':1,'pageSize':16,'status':0}
@@ -52,6 +78,8 @@ def inspect(account, course_url, page_url=''):
         anchor=item.select_one('a[data-url]')
         if not anchor:continue
         raw=anchor.get('data-url','')
+        if item.get('dataname') == 'zy':
+            continue
         exam_list=urlparse(raw).path=='/exam-ans/mooc2/exam/exam-list' and item.get('dataname')=='ks'
         if urlparse(raw).path not in ('/mooc2/work/list','/study-data/index') and not exam_list:continue
         if not all(fields.get(k) for k in ('courseid','clazzid','cpi','t','enc')):continue

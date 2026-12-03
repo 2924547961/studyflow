@@ -159,13 +159,12 @@ def test_apply_browser_mode_switches_headless_and_headed_without_relaunching_que
     w.adapter.route.side_effect=[
         {'running':True,'browser_mode':'headless'},
         {'ok':True,'browser_replaced':True,'course_automation_continues':True},
-        {'bounds':{'windowState':'minimized'}},
     ]
     w.queue_mode.setCurrentIndex(w.queue_mode.findData('minimized'))
-    w.task=lambda key,fn:fn()
+    w.task=lambda key,fn:w.done(key,fn());w.poll=Mock()
     w.apply_browser_mode()
     assert [call.args[1] for call in w.adapter.route.call_args_list]==[
-        'browser_status','open_account_browser','minimize_owned_window']
+        'browser_status','open_account_browser']
     assert w.account_modes['fixture']=='minimized'
     w.exit_requested=True;w.close()
 
@@ -177,7 +176,7 @@ def test_apply_headless_mode_uses_live_browser_handoff():
         {'ok':True,'browser_replaced':True,'course_automation_continues':True},
     ]
     w.queue_mode.setCurrentIndex(w.queue_mode.findData('headless'))
-    w.task=lambda key,fn:fn()
+    w.task=lambda key,fn:w.done(key,fn());w.poll=Mock()
     w.apply_browser_mode()
     assert [call.args[1] for call in w.adapter.route.call_args_list]==[
         'browser_status','return_account_to_background']
@@ -198,7 +197,140 @@ def test_failures_remain_visible_and_duplicate_browser_clicks_are_disabled():
     protected=[w.account_toggle,*[b for b in w.account_actions if b.text()=='显示学习网页']]
     assert len(protected)==2 and all(not b.isEnabled() for b in protected)
     w.busy.clear();w.done('启动账号:fixture',{'ok':True,'browser_replaced':False})
-    assert '已切换为有界面模式' in w.account_feedback.text()
+    assert '浏览器已连接' in w.account_feedback.text()
     w.done('启动队列:fixture',{'ok':True,'results':[{'account_id':'fixture','status':'reused','worker_status':'stopped'}]})
     assert '已暂停' in w.queue_hint.text()
+    w.exit_requested=True;w.close()
+
+
+def test_verification_replaces_mode_switch_for_blocked_account(monkeypatch):
+    w=Window();w.timer.stop();w.adapter=Mock();w.task=Mock()
+    w.done('status',{'accounts':[{'account_id':'blocked','status':'blocked',
+        'worker_terminal':True,'error_code':'VERIFICATION_REQUIRED'}]})
+    assert not w.browser_mode_button.isEnabled()
+    assert '验证' in w.queue_browser_status.text()
+    entry=Mock(return_value=True)
+    monkeypatch.setattr('app.QDesktopServices.openUrl',entry)
+    w.queue_browser_open.click()
+    entry.assert_called_once()
+    assert not any(call.args[0]=='切换浏览器模式:blocked' for call in w.task.call_args_list)
+    w.exit_requested=True;w.close()
+
+
+def test_current_browser_mode_and_draft_stay_with_each_account():
+    w=Window();w.timer.stop();w.adapter=Mock();w.task=Mock()
+    w.done('status',{'accounts':[{'account_id':aid,'status':'ready','browser_mode':mode}
+        for aid,mode in [('first','headless'),('second','minimized')]]})
+    w.done('浏览器状态:first',{'running':True,'browser_mode':'headless'})
+    w.done('浏览器状态:second',{'running':True,'browser_mode':'minimized'})
+    w.select_dashboard_account('first')
+    w.queue_mode.setCurrentIndex(w.queue_mode.findData('minimized'))
+    w.select_dashboard_account('second')
+    assert '当前：有头' in w.queue_browser_status.text()
+    assert not w.browser_mode_button.isEnabled()
+    w.select_dashboard_account('first')
+    assert '当前：无头' in w.queue_browser_status.text()
+    assert w.browser_mode_button.isEnabled()
+    assert w.queue_mode.currentData()=='minimized'
+    w.exit_requested=True;w.close()
+
+
+def test_late_browser_status_cannot_overwrite_completed_switch_or_other_account():
+    w=Window();w.timer.stop();w.adapter=Mock();w.task=Mock()
+    w.done('status',{'accounts':[{'account_id':aid,'status':'ready'} for aid in ('first','second')]})
+    w.done('浏览器状态:first',{'running':True,'browser_mode':'headless'})
+    w.done('浏览器状态:second',{'running':True,'browser_mode':'headless'})
+    w.queue_mode.setCurrentIndex(w.queue_mode.findData('minimized'))
+    w.apply_browser_mode()
+    w.select_dashboard_account('second')
+    w.done('切换浏览器模式:first',{'ok':True,'browser_mode':'minimized','course_automation_continues':False})
+    w.done('浏览器状态:first',{'running':False,'browser_mode':'headless','_requested_at':0})
+    assert w.browser_live['first'] and w.browser_modes['first']=='minimized'
+    assert '当前：无头' in w.queue_browser_status.text()
+    assert '学习任务继续' not in w.account_feedback_records['first'][0]
+    w.exit_requested=True;w.close()
+
+
+def test_preview_uses_account_page_in_both_browser_modes(monkeypatch):
+    monkeypatch.setattr('app.QMessageBox.information',Mock())
+    w=Window();w.timer.stop();w.adapter=Mock();w.task=Mock()
+    w.done('status',{'accounts':[{'account_id':'sample','status':'ready'}]})
+    for mode in ('headless','minimized'):
+        w.done('浏览器状态:sample',{'running':True,'browser_mode':mode})
+        w.task.reset_mock();w.preview_browser()
+        key,work=w.task.call_args.args
+        assert key=='浏览器预览:sample'
+        work()
+        w.adapter.route.assert_called_with('sample','read_owned_browser_view')
+        w.browser_views['sample'][0].close()
+    w.exit_requested=True;w.close()
+
+
+def test_disconnected_course_browser_connects_in_selected_mode_without_starting_learning():
+    w=Window();w.timer.stop();w.adapter=Mock();w.task=Mock()
+    w.done('status',{'accounts':[{'account_id':'sample','status':'ready'}]})
+    w.done('浏览器状态:sample',{'running':False})
+    for mode in ('headless','minimized'):
+        w.queue_mode.setCurrentIndex(w.queue_mode.findData(mode))
+        assert w.queue_browser_open.text()=='连接账号'
+        w.adapter.call.return_value={'status':'starting','browser_started':False}
+        w.queue_browser_open.click()
+        key,work=w.task.call_args.args
+        assert key=='启动账号:sample'
+        w.done(key,work())
+        w.adapter.call.assert_called_with('start_account_workspace',{'account_id':'sample','browser_mode':mode})
+        assert not w.browser_live['sample']
+        assert '正在核验' in w.account_feedback.text()
+    w.exit_requested=True;w.close()
+
+
+def test_dashboard_poll_leaves_active_playback_browser_alone():
+    w=Window();w.timer.stop();w.adapter=Mock();jobs={}
+    w.task=lambda key,work:jobs.setdefault(key,work)
+    w.done('status',{'accounts':[{'account_id':'playing','status':'running'},
+        {'account_id':'pending','status':'ready'}]})
+    w.poll()
+    assert '考试进度:playing' not in jobs
+    jobs['课程清单:playing']()
+    w.adapter.route.assert_called_once_with('playing','list_courses',cached_only=True)
+    w.exam_intents['pending']={'waiting':True}
+    w.browser_live['pending']=True
+    jobs.clear();w.poll();jobs['考试进度:pending']()
+    w.adapter.route.assert_called_with('pending','owned_exam_finish_status',refresh=True)
+    assert '考试进度:playing' not in jobs
+    w.exit_requested=True;w.close()
+
+
+def test_media_burst_keeps_latest_sample_and_preserves_transition():
+    from threading import Thread
+    w=Window();w.timer.stop();w.update_media=Mock()
+    def send():
+        w.queue_media({'account_id':'a','current':None})
+        for sample in range(500):
+            w.queue_media({'account_id':'a','current':{'sample':sample}})
+        w.queue_media({'account_id':'b','current':{'sample':1}})
+    producer=Thread(target=send);producer.start();producer.join(timeout=2)
+    assert not producer.is_alive()
+    _app.processEvents()
+    assert [{k:v for k,v in call.args[0].items() if k!='_received_at'} for call in w.update_media.call_args_list]==[
+        {'account_id':'a','current':None},{'account_id':'a','current':{'sample':499}},
+        {'account_id':'b','current':{'sample':1}}]
+    w.exit_requested=True;w.close()
+
+
+def test_desktop_reconnect_reads_automation_preferences_without_writing():
+    w=Window();w.timer.stop();w.application=Mock()
+    w.task=Mock()
+    w.apply_preferences({'auto_review':True})
+    w.done('后台服务',{'backend_pid':10,'jobs':[],'auto_review':True,'cache_only':True})
+    assert w.auto.isChecked() and w.review_mode.currentIndex()==1
+    assert not any(call.args[0]=='自动处理设置' for call in w.task.call_args_list)
+    w.exit_requested=True;w.close()
+
+
+def test_backend_owns_deferred_submission_readback(monkeypatch):
+    w=Window();w.timer.stop();w.application=Mock()
+    timer=Mock();monkeypatch.setattr('app.QTimer.singleShot',timer)
+    w.done('自动故障处理:fixture',{'recovery_kind':'submission_readback','deferred':True,'reason':'GRADING_PENDING'})
+    timer.assert_not_called()
     w.exit_requested=True;w.close()

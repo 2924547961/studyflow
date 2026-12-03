@@ -4,6 +4,7 @@ import base64
 import hashlib
 import html
 import re
+from time import monotonic
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -234,6 +235,8 @@ class AccountSession:
             return {"account_id": self.account_id, "courses": [], "attempts": attempts,
                     "inventory_confirmed":False, "error_code":"COURSE_INVENTORY_UNAVAILABLE"}
         courses = parse_courses(best[1], best[0])
+        if courses:
+            self._completion_enrollment = (monotonic() + 600, {c['url']: c for c in courses})
         return {
             "account_id": self.account_id,
             "source_url": best[0],
@@ -277,7 +280,8 @@ def _first(pattern: str, source: str) -> str | None:
 
 def parse_courses(source: str, base_url: str) -> list[dict[str, Any]]:
     courses: list[dict[str, Any]] = []
-    seen: set[str] = set()
+    by_enrollment = {}
+    generic_labels = {'课程已结束', '进入学习', '查看课程', '课程封面'}
     anchor = re.compile(r"<a\b([^>]*)>(.*?)</a>", re.I | re.S)
     for attrs, body in anchor.findall(source):
         text = _clean_text(body)
@@ -285,16 +289,30 @@ def parse_courses(source: str, base_url: str) -> list[dict[str, Any]]:
         onclick_match = re.search(r'''onclick=["'][^"']*?["']([^"']*(?:courseid|clazzid)[^"']*)["']''', attrs, re.I)
         href = href_match.group(1) if href_match else onclick_match.group(1) if onclick_match else ""
         marker = f"{href} {attrs} {text}".lower()
-        if not text or not any(token in marker for token in ("courseid", "clazzid", "studentstudy", "stucoursemiddle", "进入学习")):
+        if not any(token in marker for token in ("courseid", "clazzid", "studentstudy", "stucoursemiddle", "进入学习")):
             continue
         if not href:
             continue
+        if not text or text in generic_labels:
+            title = re.search(r'''(?:^|\s)title\s*=\s*(["'])(.*?)\1''', attrs, re.I | re.S)
+            if title and _clean_text(title[2]) not in generic_labels:
+                text = _clean_text(title[2]) or text
+        if not text:
+            continue
         url = urljoin(base_url, html.unescape(href))
         course_id = _identifier(url, text)
-        if course_id in seen:
+        query = {k.lower(): v[0] for k, v in parse_qs(urlparse(url).query).items()}
+        class_id = query.get('clazzid') or query.get('classid')
+        # Only borrow a later title from the same enrollment or exact course link.
+        key = (query['courseid'], class_id) if query.get('courseid') and class_id else url
+        existing = by_enrollment.get(key)
+        if existing:
+            if existing['name'] in generic_labels and text not in generic_labels:
+                existing['name'] = text[:200]
             continue
-        seen.add(course_id)
-        courses.append({"course_id": course_id, "name": text[:200], "url": url})
+        record = {"course_id": course_id, "name": text[:200], "url": url}
+        by_enrollment[key] = record
+        courses.append(record)
     return courses
 
 

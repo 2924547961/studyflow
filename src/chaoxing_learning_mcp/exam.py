@@ -36,7 +36,15 @@ def parse_exam_page(source: str) -> dict[str, Any]:
         raw_type = str(typed.get('value', '')) if typed else ''
         kind = {'0': 'single_choice', '1': 'multiple_choice', '3': 'true_false'}.get(raw_type, 'unsupported')
         title_node = block.select_one('.mark_name')
-        stem = title_node.select_one('div') if title_node else None
+        stem = None
+        if title_node:
+            # The full preview adds a question-number and flag toolbar before the stem.
+            # It must not supply the text used for the question fingerprint.
+            toolbar = title_node.select_one(':scope > .qnoRow')
+            if toolbar:
+                stem = toolbar.find_next_sibling('div')
+            else:
+                stem = title_node.select_one('div:not(.qnoRow)')
         title = stem.get_text(' ', strip=True) if stem else ''
         options = []
         for row in block.select('.stem_answer .answerBg'):

@@ -16,7 +16,8 @@ def fixture(monkeypatch):
     monkeypatch.setattr(b,'_state',{'status':'running','account_index':0});monkeypatch.setattr(b,'_plan',[{'account_id':'a'}])
     monkeypatch.setattr(b,'resume_learning_batch',Mock());monkeypatch.setattr(b,'_save',Mock());monkeypatch.setattr(playback_health,'stop',Mock())
     launch=Mock(return_value=(state['pw'],Mock()));monkeypatch.setattr(d,'_launch',launch)
-    monkeypatch.setattr(d,'restore_owned_window',SimpleNamespace(__wrapped__=Mock(return_value={})))
+    monkeypatch.setattr(d,'restore_owned_window',SimpleNamespace(
+        __wrapped__=Mock(return_value={'bounds':{'windowState':'normal'}})))
     return state,page,browser,launch
 
 def test_transfers_only_this_session_and_pauses_only_its_queue(monkeypatch):
@@ -62,9 +63,14 @@ def test_actual_edge_headless_headed_headless_preserves_cookie_and_storage(monke
             self.send_response(200);self.end_headers();self.wfile.write(b'<title>Local handoff fixture</title>fixture')
     server=ThreadingHTTPServer(('127.0.0.1',0),Handler)
     thread=threading.Thread(target=server.serve_forever,daemon=True);thread.start()
-    launch=d._launch
+    launch=d._launch;restore=d.restore_owned_window
     state,_,_,_=fixture(monkeypatch)
     monkeypatch.setattr(d,'_launch',launch)
+    restore_result={}
+    def observe_window():
+        restore_result.update(restore.__wrapped__())
+        return restore_result
+    monkeypatch.setattr(d,'restore_owned_window',SimpleNamespace(__wrapped__=observe_window))
     pw,browser=launch('msedge',True)
     context=browser.new_context();page=context.new_page()
     url=f'http://127.0.0.1:{server.server_address[1]}/'
@@ -72,13 +78,19 @@ def test_actual_edge_headless_headed_headless_preserves_cookie_and_storage(monke
         context.add_cookies([{'name':'fixture','value':'memory-cookie','url':url}]);page.goto(url)
         page.evaluate("localStorage.setItem('fixture','memory-storage')")
         state.update(browser=browser,context=context,page=page,pw=pw)
+        preview=d.read_owned_browser_view()
+        assert preview['browser_mode']=='headless' and preview['image_base64'] and not preview['platform_write']
         first=switch(d,False)
         assert first['ok'] and state['headless'] is False and first['browser_replaced']
+        assert first['window_opened'] is True, (first,restore_result)
+        preview=d.read_owned_browser_view()
+        assert preview['browser_mode']=='minimized' and preview['image_base64'] and not preview['platform_write']
         assert state['page'].evaluate("localStorage.getItem('fixture')")=='memory-storage'
         assert next(c for c in state['context'].cookies() if c['name']=='fixture')['value']=='memory-cookie'
         second=switch(d,True)
         assert second['ok'] and state['headless'] is True
         assert state['page'].evaluate("localStorage.getItem('fixture')")=='memory-storage'
+        assert next(c for c in state['context'].cookies() if c['name']=='fixture')['value']=='memory-cookie'
     finally:
         state['browser'].close();pw.stop();server.shutdown();server.server_close();thread.join(timeout=2)
 
@@ -122,6 +134,16 @@ def test_mode_switch_preserves_stopped_queue(monkeypatch):
     b._state['status']='stopped'
     result=switch(d,False)
     assert result['ok'] and b._state['status']=='stopped'
+    assert result['course_automation_continues'] is False
+
+
+def test_failed_window_restore_reports_handoff_and_window_separately(monkeypatch):
+    state,page,old,launch=fixture(monkeypatch)
+    d.restore_owned_window.__wrapped__.return_value={'ok':False,'error_code':'OWNED_WINDOW_RESTORE_FAILED'}
+    result=switch(d,False)
+    assert result['ok'] and result['browser_replaced'] and not state['headless']
+    assert result['window_opened'] is False
+    assert result['window_error']=='OWNED_WINDOW_RESTORE_FAILED'
 
 def test_closed_verified_exam_reopens_only_observed_same_course_list(monkeypatch):
     state,page,old,launch=fixture(monkeypatch)

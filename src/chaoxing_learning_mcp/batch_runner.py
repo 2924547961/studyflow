@@ -203,7 +203,7 @@ def start_learning_batch(accounts:list[dict], state_path:str='', rate:float=1.25
     """
     global _plan,_path,_thread,_rate
     from . import course_tasks as tasks,course_direct as direct
-    if rate not in (1,1.25,2):raise ValueError('Rate must be 1, 1.25 or 2')
+    if rate not in (1,1.25,1.5,2):raise ValueError('Rate must be 1, 1.25, 1.5 or 2')
     with _lock:
         if _state['status'] not in ('idle','stopped','completed'):
             raise ValueError('A batch already exists; resume it instead of duplicating')
@@ -296,17 +296,22 @@ def set_learning_batch_rate(rate:float=1.25) -> dict:
     """Set this account's current/future rate; return actual readback, never silent fallback."""
     global _rate
     from . import course_direct as d
-    if rate not in (1,1.25,2):raise ValueError('Rate must be 1, 1.25 or 2')
-    _rate=rate;_state['requested_rate']=rate
+    if rate not in (1,1.25,1.5,2):raise ValueError('Rate must be 1, 1.25, 1.5 or 2')
     watch=d._state.get('video_watch',{})
     if watch.get('enabled') and watch.get('status') in ('playing','armed'):
         result=d.control_owned_video(action='play',rate=rate,bring_to_front=False)
         actual=result.get('sample',{}).get('playback_rate')
         _state['actual_rate']=actual
-        effective = result.get('effective_rate', rate)
-        applied = effective is not None and actual == effective
-        if not applied:_attention('blocked','REQUESTED_PLAYBACK_RATE_NOT_APPLIED')
-        _save();return {'requested_rate':rate,'actual_rate':actual,'applied':applied,'result':result}
+        rate_selected = result.get('effective_rate') == rate and actual == rate
+        applied = rate_selected and result.get('playback_verified') is True
+        if rate_selected:
+            _rate=rate;_state['requested_rate']=rate
+        elif not result.get('playback_continues'):
+            _attention('blocked','REQUESTED_PLAYBACK_RATE_NOT_APPLIED')
+        _save();return {'requested_rate':rate,'actual_rate':actual,'applied':applied,
+                       'playback_verified':applied,'verification_pending':rate_selected and not applied,
+                       'playback_continues':result.get('playback_continues',False),'result':result}
+    _rate=rate;_state['requested_rate']=rate
     _save();return {'requested_rate':rate,'applied_to_future_videos':True,'current_task_unchanged':True}
 
 
@@ -437,12 +442,13 @@ def recover_current_task(renew_session: bool = False, recover_read_worker: bool 
             'next_action':'inspect_current_task then resume_learning_batch'}
 
 
-def _attention(kind, detail=''):
+def _attention(kind, detail='', *, recoverable=False):
     with _lock:
         if _state.get('status')=='stopped':return
+        requires_user=kind=='awaiting_verification' or kind=='blocked' and not recoverable
         _state.update(status=kind,review_required=kind=='awaiting_review',attention=detail,
-                      attention_owner='host_reviewer' if kind=='awaiting_review' else 'user' if kind in ('blocked','awaiting_verification') else 'script',
-                      user_action_required=kind in ('blocked','awaiting_verification'))
+                      attention_owner='host_reviewer' if kind=='awaiting_review' else 'user' if requires_user else 'script',
+                      user_action_required=requires_user)
     _save()
 
 
@@ -708,7 +714,7 @@ def _step_impl():
         action=result.get('next_action','Inspect remaining task cards')
         _attention('awaiting_review',{'observe_video_question':'video_question',
                    'observe_chapter_quiz':'chapter_quiz'}.get(action,action));return
-    if result['sample'].get('playback_rate') != result.get('effective_rate', _rate):
+    if result.get('status') == 'rate_not_applied' or result['sample'].get('playback_rate') != _rate:
         _attention('blocked','REQUESTED_PLAYBACK_RATE_NOT_APPLIED');return
     if not result['sample'].get('paused') and not result['sample'].get('ended'):
         begin(account_id)
@@ -719,9 +725,7 @@ def _step_impl():
 
 def _defer_unpublished_quiz_after_read_timeout():
     """Skip a timed-out quiz only after a fresh read proves it is unpublished."""
-    from . import runtime_resilience,course_direct as d
-    if runtime_resilience.classify(TimeoutError()) != 'READ_TIMEOUT_TRANSIENT':
-        return False
+    from . import course_direct as d
     current=_state.get('current') or {}
     if not current.get('chapter_id') or _state.get('submit_attempted') or d.course_extension._pending:
         return False
@@ -749,11 +753,12 @@ def _defer_unpublished_quiz_after_read_timeout():
 
 def _handle_failure(exc):
     from . import course_direct as d
-    from .runtime_resilience import backoff
+    from .runtime_resilience import backoff,classify
     current=_state.get('current',{})
     key=tuple(str(current.get(k,'')) for k in ('account_id','course_id','chapter_id'))
     # Retry only the READ/inspection queue path, never a pending write or review.
-    guarded=d._state.get('submit_attempted') or d.course_extension._pending
+    guarded=_state.get('submit_attempted') or d._state.get('submit_attempted') or d.course_extension._pending
+    recovery_code=None if guarded else classify(exc)
     if not guarded and str(exc)=='Visible video question requires review; use observe_video_question':
         _state.pop('error_code',None);_state.pop('error_type',None)
         _attention('awaiting_review','video_question');return
@@ -764,7 +769,7 @@ def _handle_failure(exc):
                       error_code=_state['transient_recovery']['error_code'],
                       attention='Same-account read recovery; existing browser preserved')
         _save();return
-    if _defer_unpublished_quiz_after_read_timeout():
+    if recovery_code=='READ_TIMEOUT_TRANSIENT' and _defer_unpublished_quiz_after_read_timeout():
         return
     frames=traceback.extract_tb(exc.__traceback__)[-3:]
     diagnostics=[{'type':type(exc).__name__,
@@ -780,7 +785,7 @@ def _handle_failure(exc):
         _attention('awaiting_verification','Current account verification')
     else:
         _state['error_code']='TRANSIENT_RECOVERY_EXHAUSTED' if _state.get('transient_recovery') else 'TASK_INSPECTION_REQUIRED'
-        _attention('blocked','Inspect current task; no automatic replay or account switch')
+        _attention('blocked','Inspect current task; no automatic replay or account switch',recoverable=recovery_code is not None)
 
 
 def _clear_verified_attention():
@@ -806,22 +811,37 @@ def _step():
         return _step_locked()
 
 
+def _clear_confirmed_read_recovery():
+    """Retire read retries after a fresh playing sample for this owned task."""
+    if _state.get('status')!='running' or not _state.get('transient_recovery'):return
+    from . import course_direct as d
+    if _state.get('submit_attempted') or d._state.get('submit_attempted') or d.course_extension._pending:return
+    watch=d._state.get('video_watch',{});sample=watch.get('sample') or {}
+    current=_state.get('current') or {}
+    observed=watch.get('sample_observed_monotonic') or 0
+    if (watch.get('enabled') is True and watch.get('status') in ('armed','playing')
+            and sample.get('paused') is False and sample.get('ended') is False
+            and current.get('account_id') and current.get('course_id') and current.get('chapter_id')
+            and _watch_matches_current(d,watch,current) and observed>=_state.get('retry_due',0)
+            and 0<=time.monotonic()-observed<=10):
+        from .runtime_resilience import clear
+        clear(_state)
+        _state.pop('retry_due',None)
+        _state.update(attention_owner='script',user_action_required=False)
+        _save()
+
+
 def _step_locked():
     """Hot-loadable dispatch: even an existing older queue thread uses this wrapper.
 
     Recovery waits only on this account's queue thread; the browser and host stay
     alive. No reliance on replacing a currently executing Python loop frame.
     """
-    from . import course_direct as d
-    from .runtime_resilience import clear
     while _state.get('status')=='running':
         try:
             _step_impl()
             _clear_verified_attention()
-            if (_state.get('transient_recovery') or _state.get('error_code')) and _state.get('status')=='running' and d._state.get('video_watch',{}).get('status')=='playing':
-                clear(_state)
-                _state.update(attention_owner='script',user_action_required=False)
-                _save()
+            _clear_confirmed_read_recovery()
             return
         except Exception as exc:
             _handle_failure(exc)
@@ -861,13 +881,6 @@ def _loop():
                 _state['status']='running'
             if _state['status']=='running':
                 _step()
-                # Only a confirmed stable playback or a completed course clears
-                # retry budget, not a merely successful but inconclusive read.
-                from . import course_direct as d
-                if (_state.get('transient_recovery') or _state.get('error_code')) and _state.get('status')=='running' and d._state.get('video_watch',{}).get('status')=='playing':
-                    clear(_state)
-                    _state.update(attention_owner='script',user_action_required=False)
-                    _save()
             elif _state['status']=='awaiting_verification':
                 from . import course_direct as d, course_tasks
                 if _state.get('verification_source') == 'course_inventory':

@@ -11,6 +11,20 @@ from .application_core import (ActionError, AttachedReview, ModelReviewer,
     ReviewCoordinator, ExamCoordinator, RecoveryCoordinator, audit_data, discover_models)
 
 
+RETRY_DELAYS = (5, 15, 30)
+READBACK_DELAYS = (5, 15, 30, 45, 60)
+
+
+def verification_required(row):
+    return (row.get('status') == 'awaiting_verification'
+            or row.get('error_code') == 'VERIFICATION_REQUIRED'
+            or (row.get('current') or {}).get('watch_status') == 'awaiting_verification')
+
+
+def requires_account_action(row):
+    return row.get('user_action_required') is True or verification_required(row)
+
+
 class LocalAdapter:
     def __init__(self, events): self.on_event=events
     def route(self, account, tool, **arguments):
@@ -165,6 +179,7 @@ class ApplicationService:
     def _run(self, job_id, parameters, model):
         with self.lock:job=self.jobs[job_id];account=job['account_id'];operation=job['operation']
         evidence=parameters.get('evidence','')
+        outcome={'state':'failed','error':'TASK_INTERRUPTED'}
         def progress(value):
             with self.lock:job['progress']=audit_data(value)
         try:
@@ -174,12 +189,6 @@ class ApplicationService:
                     key=(account,tuple(result['question_fingerprints']))
                     with self.reviews.guard:self.reviews.attempted.discard(key)
                     with self.lock:self.auto_attempts={x for x in self.auto_attempts if x[0]!=account}
-                for _ in range(6):
-                    if (result.get('recovery_kind')!='submission_readback' or result.get('recovered')
-                            or result.get('reason') not in ('ORIGINAL_OWNER_NOT_IDLE','READBACK_PENDING','GRADING_PENDING','GRADING_READ_TRANSIENT')):break
-                    self.event({'account':account,'event':'原提交只读核验中','result':{'reason':result.get('reason')}})
-                    if self.shutdown.wait(5):break
-                    result=self.recovery.auto_repair(account)
                 if result.get('resumed') is True:
                     # A short running transition can be missed between polls.
                     # Permit a fresh observation after recovery, while keeping
@@ -194,16 +203,16 @@ class ApplicationService:
                 if parameters.get('auto_submit') is True and result.get('status')=='review_complete':
                     result=self.adapter.route(account,'start_owned_exam_finish',authorized=True,
                         threshold_minutes=parameters.get('threshold',40),notify_email=parameters.get('notify',True))
-            with self.lock:job['state']='completed';job['result']=audit_data(result)
+            outcome={'state':'completed','result':audit_data(result)}
         except Exception as exc:
             # Never expose provider bodies, URLs, credentials or arbitrary exception messages.
             code=str(exc) if isinstance(exc,ActionError) else type(exc).__name__
-            with self.lock:job['state']='failed';job['error']=audit_data(code)
+            outcome={'state':'failed','error':audit_data(code)}
         finally:
+            # Publish the terminal state and release the account together.
             with self.lock:
-                job['finished_at']=time.time();self.active.pop(account,None)
-                # Keep the scene dedup until a newer running snapshot arrives.
-                # A confirmed write must not be retriggered by stale awaiting_review.
+                job.update(outcome, finished_at=time.time())
+                if self.active.get(account)==job_id:self.active.pop(account,None)
             if operation=='review' and (job.get('error') in ('RPC_OPERATION_FAILED_OR_UNKNOWN','CONNECTION_OR_RESULT_UNKNOWN','STATUS_CONNECTION_RETRY_PENDING','WORKER_TOOL_FAILED')
                     or (job.get('result') or {}).get('submission_pending') is True):
                 try:self.start(account,'recover')
@@ -212,7 +221,7 @@ class ApplicationService:
     def job(self, job_id):
         with self.lock:
             if job_id not in self.jobs:raise ActionError('APPLICATION_JOB_NOT_FOUND')
-            return copy.deepcopy({k:v for k,v in self.jobs[job_id].items() if k!='fingerprint'})
+            return copy.deepcopy({k:v for k,v in self.jobs[job_id].items() if k not in ('fingerprint','retry_scope')})
 
     def snapshot(self, after=0):
         with self.lock:
@@ -251,43 +260,32 @@ class ApplicationService:
                 self.recovery_since.pop(account,None)
             previous=next((j for j in reversed(list(self.jobs.values()))
                            if j['account_id']==account),{})
+        if requires_account_action(row) or row.get('status') not in ('awaiting_review','blocked'):
+            self._cancel_retry(previous)
+            return
         prior_result=previous.get('result') or {}
-        # Review/model/read failures have not dispatched a platform write.
-        # Retry only explicitly classified transient errors, with a budget.
         retry_review=(previous.get('operation')=='review' and previous.get('state')=='failed'
                       and previous.get('error')=='MODEL_TRANSPORT_RETRYABLE')
         retry_recovery=(previous.get('operation')=='recover' and (
             previous.get('state')=='failed' and previous.get('error') in (
-                    'RPC_OPERATION_FAILED_OR_UNKNOWN','STATUS_CONNECTION_RETRY_PENDING','WORKER_TOOL_FAILED',
-                    'WORKER_TASK_FAILED','TASK_START_FAILED')
+                'RPC_OPERATION_FAILED_OR_UNKNOWN','STATUS_CONNECTION_RETRY_PENDING','WORKER_TOOL_FAILED',
+                'WORKER_TASK_FAILED','TASK_START_FAILED')
             or previous.get('state')=='completed' and prior_result.get('recovery_kind') in ('task_loading','external_attention')))
-        if row.get('status') in ('awaiting_review','blocked') and (retry_review or retry_recovery):
-            counts=self.__dict__.setdefault('retry_counts',{}).setdefault(account,{})
-            key=(current.get('course_id'),current.get('chapter_id'),previous['operation'])
-            count=counts.get(key,0);delays=(5,15,30)
-            previous['automatic_retry']={'state':'scheduled' if count<len(delays) else 'exhausted',
-                'attempts':count,'limit':len(delays),
-                'due_at':previous.get('finished_at',time.time())+delays[count] if count<len(delays) else None}
-            if count<len(delays) and time.time()-previous.get('finished_at',time.time())>=delays[count]:
-                if retry_review and (not self.auto_review or not(self.model or self.cache_only)):return
-                supplied=snapshot.get('review_evidence',{}).get(account,{})
-                supplied=supplied if supplied.get('chapter_id')==current.get('chapter_id') else {}
-                parameters={'attention':row.get('attention'),'evidence':supplied.get('text',''),
-                    'attached':supplied.get('attached_review'),'cache_only':self.cache_only} if retry_review else None
-                self.start(account,previous['operation'],parameters)
-                counts[key]=count+1
-                self.event({'account':account,'event':'瞬时故障自动重试','attempt':count+1,
-                            'operation':previous['operation']})
-            return
-        if (row.get('status') in ('awaiting_review','blocked')
-                and previous.get('operation')=='recover' and previous.get('state')=='completed'
-                and prior_result.get('recovery_kind') in ('pending_review','pending_read_worker','submission_readback') and prior_result.get('deferred') is True
-                and time.time()-previous.get('finished_at',time.time())>=5):
-            # The original worker may finish after the RPC caller timed out.
-            # Recheck its health/result; never restart the model or submission.
-            try:self.start(account,'recover')
-            except ActionError:pass
-            return
+        deferred=(previous.get('operation')=='recover' and previous.get('state')=='completed'
+                  and prior_result.get('recovery_kind') in ('pending_review','pending_read_worker','submission_readback')
+                  and prior_result.get('deferred') is True)
+        retry_scope=(current.get('course_id'),current.get('chapter_id'),row.get('attention'),
+                     (current.get('media_progress') or {}).get('next_video_number'))
+        if retry_review or retry_recovery or deferred:
+            with self.lock:
+                original_scope=previous.setdefault('retry_scope',retry_scope)
+            if original_scope!=retry_scope or (retry_review and (
+                    row.get('attention') not in ('chapter_quiz','video_question') or
+                    not self.auto_review or not (self.model or self.cache_only))):
+                self._cancel_retry(previous)
+            else:
+                self._retry_account(account, row, snapshot, previous, retry_scope, retry_review, deferred)
+                return
         # A concrete chapter/video review is not a worker fault.  Treating its
         # stale inspection code as one started a second recovery beside the
         # review job, which made a normal task point look repeatedly stuck.
@@ -331,11 +329,50 @@ class ApplicationService:
                         and (previous.get('result') or {}).get('confirmed') is True
                         and time.time()-previous.get('finished_at',time.time())>=5):return
             self.auto_attempts.add(identity)
-        try:self.start(account,'review',{'attention':row['attention'],'evidence':supplied.get('text',''),
-            'attached':supplied.get('attached_review'),'cache_only':self.cache_only})
+        try:
+            started=self.start(account,'review',{'attention':row['attention'],'evidence':supplied.get('text',''),
+                'attached':supplied.get('attached_review'),'cache_only':self.cache_only})
+            self._bind_retry_scope(started,retry_scope)
         except Exception:
             self.auto_attempts.discard(identity)
             raise
+
+    def _cancel_retry(self, job):
+        with self.lock:
+            retry=job.get('automatic_retry') or {}
+            if retry.get('state')=='scheduled':
+                retry.update(state='cancelled',due_at=None)
+
+    def _bind_retry_scope(self, started, scope):
+        if isinstance(started,dict):
+            with self.lock:
+                job=self.jobs.get(started.get('id'))
+                if job is not None:
+                    job.setdefault('retry_scope',scope)
+
+    def _retry_account(self, account, row, snapshot, previous, scope, retry_review, deferred):
+        delays=READBACK_DELAYS if deferred else RETRY_DELAYS
+        operation=previous['operation']
+        key=(*scope,operation,'readback' if deferred else 'transient')
+        with self.lock:
+            counts=self.__dict__.setdefault('retry_counts',{}).setdefault(account,{})
+            count=counts.get(key,0)
+            now=time.time()
+            due=previous.get('finished_at',now)+delays[count] if count<len(delays) else None
+            previous['automatic_retry']={'state':'scheduled' if due is not None else 'exhausted',
+                'attempts':count,'limit':len(delays),'due_at':due}
+            if due is None or now<due:
+                return
+        supplied=snapshot.get('review_evidence',{}).get(account,{})
+        supplied=supplied if supplied.get('chapter_id')==scope[1] else {}
+        parameters={'attention':row.get('attention'),'evidence':supplied.get('text',''),
+            'attached':supplied.get('attached_review'),'cache_only':self.cache_only} if retry_review else None
+        started=self.start(account,operation,parameters)
+        self._bind_retry_scope(started,scope)
+        with self.lock:
+            counts[key]=count+1
+        self.event({'account':account,'event':'原任务只读核验' if deferred else '瞬时故障自动重试',
+            'attempt':count+1,'operation':operation})
 
     def start_supervisor(self):
         with self.lock:

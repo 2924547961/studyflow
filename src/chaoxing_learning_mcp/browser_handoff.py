@@ -70,10 +70,18 @@ def switch(d,headless):
     if result.get('ok'):
         playback_health.stop()  # explicit manual pause is not an unexpected stall
         d._state['keep_window_visible']=not headless
-        if not headless:d.restore_owned_window.__wrapped__()
+        if not headless:
+            try:
+                window=d.restore_owned_window.__wrapped__()
+            except Exception:
+                window={'ok':False,'error_code':'OWNED_WINDOW_RESTORE_FAILED'}
+            visible=(window.get('bounds') or {}).get('windowState') in ('normal','maximized','fullscreen')
+            result['window_opened']=window.get('ok') is not False and visible
+            if not result['window_opened']:
+                result['window_error']=window.get('error_code') or 'OWNED_WINDOW_RESTORE_FAILED'
         # A visible course window is still owned by the automatic dispatcher.
         if batch._state.get('attention')=='manual_browser':
             batch.resume_learning_batch()
             result['queue_resumed']=True
-        result['course_automation_continues']=True
+        result['course_automation_continues']=batch._state.get('status')=='running'
     return result

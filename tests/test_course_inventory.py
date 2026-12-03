@@ -16,6 +16,17 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(parse_directory('<a>作业</a>')['status'],'unknown')
     def test_zero_label_unknown(self):
         self.assertEqual(parse_directory('<div class="chapter_item" id="cur2">0</div>')['chapters'][0]['status'],'unknown')
+    def test_directory_badge_and_counts_without_course_total(self):
+        badge = '<div class="catalog_task"><div class="catalog_state icon_yiwanc catalog_tishi56"><span class="bntHoverTips">已完成<i></i></span></div></div>'
+        pending = '<div class="catalog_task"><span class="bntHoverTips">2个待完成任务点</span></div>'
+        zero = '<span class="catalog_points_yi">0</span>'
+        labels = [badge, pending, zero, "已完成", badge + pending]
+        result = parse_directory("".join(f'<div class="chapter_item" id="cur{i}">{label}</div>' for i,label in enumerate(labels)))
+        self.assertEqual(result["chapter_counts"], {"total": 5, "complete": 1, "incomplete": 1, "unknown": 2, "conflict": 1})
+        self.assertIsNone(result["directory_progress"])
+        self.assertEqual(result["chapters"][0]["evidence"], "已完成")
+        self.assertEqual(result["chapters"][1]["remaining_tasks"], 2)
+        self.assertIn("已完成", result["chapters"][4]["evidence"])
     def test_conflicting_marker(self):
         d=parse_directory('<div class="chapter_item" id="cur2">1个待完成任务点 全部任务点已完成</div>')
         self.assertEqual(d['chapters'][0]['status'],'conflict')

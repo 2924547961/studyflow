@@ -220,3 +220,101 @@ def test_incomplete_grading_does_not_claim_full_score():
     result = parse_exam_grading('<p>题量：85</p><div class="aiAreaContent">我的答案：A</div>')
     assert not result['grading_complete']
     assert not result['full_score_verified']
+
+def test_exam_preview_uses_stem_after_number_and_flag_toolbar():
+    from chaoxing_learning_mcp.exam import parse_exam_page
+    fixture = '''
+        <div class="singleQuesId" data="42"><input name="type42" value="0">
+        <h3 class="mark_name"><div class="qnoRow"><span>1. (单选题, 1.0 分)</span><span>标记</span></div>
+        <div>哪一项是论文的引言？</div></h3>
+        <div class="stem_answer"><div class="answerBg"><span data="A">A</span>
+        <div class="answer_p">绪论</div></div></div></div>
+    '''
+    question = parse_exam_page(fixture)['questions'][0]
+    assert question['ready_for_review'] and question['question'] == '哪一项是论文的引言？'
+    missing = parse_exam_page(fixture.replace('<div>哪一项是论文的引言？</div>', ''))['questions'][0]
+    assert not missing['ready_for_review'] and not missing['question']
+
+def test_defer_unreviewed_question_preserves_blank_and_verifies_next_position():
+    from unittest.mock import Mock
+    before = {'question_token':'first', 'state':{'start':'0','allowAnswerBack':'1'},
+              'questions':[{'question_id':'42','saved_answer':''}]}
+    after = {'question_token':'second', 'state':{'start':'1','allowAnswerBack':'1'}}
+    page = Mock()
+    page.get_by_role.return_value.count.return_value = 1
+    page.get_by_role.return_value.is_visible.return_value = True
+    run = ExamRun('', (), total=2)
+    driver = SequentialExam(page, run)
+    driver.read = Mock(side_effect=[before,after])
+    driver._assert_selected = Mock()
+    gates = Mock()
+    result = driver.defer_blank_question(before, gates)
+    assert result['deferred_number'] == 1 and not result['answer_saved'] and run.state == 'ready'
+    assert not run.saved and result['current'] is after
+    driver._assert_selected.assert_called_once_with(before['questions'][0], '')
+    page.get_by_role.return_value.click.assert_called_once()
+    blocked = driver.defer_blank_question({**before, 'state':{'start':'0','allowAnswerBack':'0'}}, gates)
+    assert blocked['reason'] == 'back_navigation_unconfirmed'
+    page.get_by_role.return_value.click.assert_called_once()
+
+
+def test_recover_blank_navigation_requires_matching_unanswered_question(monkeypatch):
+    from unittest.mock import Mock
+    from chaoxing_learning_mcp import course_direct, owned_exam
+    run = ExamRun('', (), state='needs_attention', error='UNANSWERED_NAVIGATION_OUTCOME_UNKNOWN')
+    driver = Mock(run=run)
+    driver.read.return_value = {'state':{'start':'4'}, 'questions':[
+        {'question_id':'42','fingerprint':'original','saved_answer':''}]}
+    monkeypatch.setitem(course_direct._state, 'owned_exam_run', run)
+    monkeypatch.setattr(course_direct, '_worker_failed', False)
+    monkeypatch.setattr(course_direct, '_run', lambda callback: callback())
+    monkeypatch.setattr(course_direct, '_check_gates', Mock())
+    monkeypatch.setattr(owned_exam, '_driver', lambda: driver)
+    assert not owned_exam.recover_owned_exam_worker(5, 'other')['recovered']
+    assert run.state == 'needs_attention'
+    assert owned_exam.recover_owned_exam_worker(5, 'original')['recovered']
+    assert run.state == 'ready' and not run.error and not run.saved
+    driver.page.get_by_role.assert_not_called()
+
+
+def test_numbered_exam_navigation_checks_the_recorded_preview_and_uses_native_card():
+    from unittest.mock import Mock
+    first = {'question_id':'1','fingerprint':'first','saved_answer':''}
+    second = {'question_id':'2','fingerprint':'second','saved_answer':''}
+    before = {'identity':{'courseId':'fixture'}, 'state':{'start':'0','allowAnswerBack':'1'},
+              'questions':[first]}
+    after = {'identity':before['identity'], 'state':{'start':'1','allowAnswerBack':'1'},
+             'questions':[second]}
+    inventory = {'all_questions_loaded':True,'identity':before['identity'],'questions':[first,second]}
+    page = Mock()
+    control = page.locator.return_value.filter.return_value
+    control.count.return_value = 1
+    control.is_visible.return_value = True
+    run = ExamRun('', (), total=2)
+    driver = SequentialExam(page, run)
+    driver.read = Mock(side_effect=[before,after])
+    driver._assert_selected = Mock()
+    check_gates = Mock()
+    result = driver.open_numbered_question(2, inventory, check_gates)
+    assert result['reason'] == 'numbered_question_opened' and result['current'] is after
+    driver._assert_selected.assert_called_once_with(first, '')
+    control.click.assert_called_once()
+    assert run.state == 'ready' and not run.saved
+    run.state = 'needs_attention'
+    assert driver.open_numbered_question(2, inventory, check_gates)['reason'] == 'readback_required'
+    control.click.assert_called_once()
+
+
+def test_existing_exam_run_uses_new_progress_implementation_after_reload(monkeypatch):
+    from chaoxing_learning_mcp import course_direct, owned_exam
+    from chaoxing_learning_mcp.exam import EXAM_PATH
+    from chaoxing_learning_mcp.exam_browser import attempt_key
+    url='https://mooc1.chaoxing.com'+EXAM_PATH+'?courseId=1&classId=2&tId=3&id=4'
+    page=SimpleNamespace(url=url,is_closed=lambda:False,title=lambda:'fixture')
+    previous=type('ExamRun',(owned_exam.ExamRun,),{'__module__':owned_exam.ExamRun.__module__})
+    run=previous('owned',attempt_key(url),saved={'42':{'answer':'A','fingerprint':'fixture'}})
+    monkeypatch.setitem(course_direct._state,'owned_exam_run',run)
+    monkeypatch.setitem(course_direct._state,'context',SimpleNamespace(pages=[page]))
+    upgraded=owned_exam._driver().run
+    assert upgraded is run and type(upgraded) is owned_exam.ExamRun
+    assert upgraded.progress()['saved_question_ids']==['42']

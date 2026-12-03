@@ -1370,19 +1370,76 @@ def _player_script_for_frame(cdp,scripts,frame):
     return matches[0]
 
 
+def _select_public_rate(frame, preferred_rates, *, accept_current=False):
+    """Use the player's visible speed menu and read the real media element."""
+    initial_rate = _watch_sample(frame)['playback_rate']
+    result = {'actual_rate': initial_rate, 'offered_rates': [],
+              'applied': False, 'changed': False, 'method': 'native_player_menu'}
+    if accept_current and result['actual_rate'] == preferred_rates[0]:
+        return {**result, 'applied': True, 'method': 'current_media_rate'}
+    button = frame.locator('button.vjs-playback-rate')
+    if button.count() != 1 or not button.is_visible() or not button.is_enabled():
+        return {**result, 'reason': 'rate_menu_unavailable'}
+    button.hover(timeout=6000)
+    menu = frame.locator('div.vjs-playback-rate .vjs-menu-item:visible')
+    label_text = "item => (item.querySelector('.vjs-menu-item-text') || item).innerText"
+    labels = menu.evaluate_all(f"items => items.map({label_text})")
+    result['offered_rates'] = labels
+    for speed in preferred_rates:
+        number = re.escape(f'{speed:g}') + ('0*' if speed % 1 else r'(?:\.0+)?')
+        matches = [index for index, label in enumerate(labels)
+                   if re.fullmatch(rf'\s*{number}\s*(?:x|×|倍(?:速)?)?\s*', label, re.I)]
+        if len(matches) != 1:
+            continue
+        choice = menu.nth(matches[0]).element_handle(timeout=1000)
+        if choice.evaluate(label_text) != labels[matches[0]]:
+            return {**result, 'reason': 'rate_menu_changed'}
+        if not choice.is_enabled() or 'vjs-disabled' in (choice.get_attribute('class') or '').split():
+            continue
+        choice.click(timeout=6000)
+        frame.wait_for_timeout(450)
+        result['actual_rate'] = _watch_sample(frame)['playback_rate']
+        if result['actual_rate'] == speed:
+            return {**result, 'applied': True, 'changed': speed != initial_rate,
+                    'menu_selected': choice.get_attribute('aria-checked') == 'true'}
+        if speed != preferred_rates[-1]:
+            button.hover(timeout=6000)
+            labels = menu.evaluate_all(f"items => items.map({label_text})")
+            result['offered_rates'] = labels
+    return {**result, 'reason': 'requested_rate_not_applied'}
+
+
+def _offered_playback_rate(frame, preferred_rates):
+    result = _select_public_rate(frame, preferred_rates)
+    return result['actual_rate'] if result['applied'] else None
+
+
+def _verified_playback_sample(frame, rate, check_gates):
+    before = _watch_sample(frame)
+    frame.wait_for_timeout(450)
+    check_gates()
+    after = _watch_sample(frame)
+    verified = (before['playback_rate'] == after['playback_rate'] == rate
+                and not after['paused'] and not after['ended']
+                and after['current_time'] > before['current_time']
+                and after['decoded_frames'] > before['decoded_frames'])
+    return after, verified
+
+
 @_serialized
 def control_owned_video(action: str = "inspect", bring_to_front: bool = False,
                         rate: float = 1.25, minimize: bool = True,
                         allow_completed_replay: bool = False) -> dict[str, Any]:
-    """Inspect media; play initializes muted UI, applies inspected 1.25 adapter, minimizes and watches locally. Never seek. Use rate=1 for normal speed."""
-    if action == "play" and rate not in (1.0, 1.25, 2.0):
-        raise ValueError("Automatic playback supports 1, 1.25 or 2")
+    """Inspect media or play at a speed available in the native player menu."""
+    if action == "play" and rate not in (1.0, 1.25, 1.5, 2.0):
+        raise ValueError("Automatic playback supports 1, 1.25, 1.5 or 2")
     if action not in ("inspect", "play", "pause"):
         raise ValueError("action must be inspect, play or pause")
     page = _require_page()
     selected_frame = None
+    initial_sample = None
     def control():
-        nonlocal selected_frame
+        nonlocal initial_sample, selected_frame
         _check_gates(page)
         if action=='play':
             current=[c for c in _cards(page) if 'active' in c.get('active','').split()]
@@ -1395,6 +1452,7 @@ def control_owned_video(action: str = "inspect", bring_to_front: bool = False,
         def sample():
             return video.evaluate('v => ({current_time:v.currentTime,duration:Number.isFinite(v.duration)?v.duration:null,decoded_frames:v.getVideoPlaybackQuality().totalVideoFrames,paused:v.paused,ended:v.ended,muted:v.muted,playback_rate:v.playbackRate})')
         before = sample()
+        initial_sample = before
         if action=='play' and _video_frame_finished(page,frame):
             return {'status':'already_completed','sample':before,'platform_write':False,
                     'next_action':'Confirm directory and inspect the next task card; do not replay completed video'}
@@ -1414,9 +1472,6 @@ def control_owned_video(action: str = "inspect", bring_to_front: bool = False,
                 raise ValueError('Visible video question requires review; use observe_video_question')
             if bring_to_front and not _state.get('headless', True):
                 page.bring_to_front()
-            permitted = (1, 1.25, 2) if rate == 2 else (1, _state.get('requested_playback_rate', 1))
-            if before['playback_rate'] not in permitted:
-                raise ValueError("Playback rate differs from the user-requested speed")
             # The first-use note tooltip overlays the volume button. Dismiss its
             # observed acknowledgement normally; never force through overlays.
             onboarding = frame.get_by_text('知道了', exact=True)
@@ -1472,32 +1527,49 @@ def control_owned_video(action: str = "inspect", bring_to_front: bool = False,
     if action == 'play':
         completed=selected_completed()
         if completed:return completed
-        _state['requested_playback_rate'] = rate
-        effective_rate = rate
-        if rate == 2:
-            effective_rate = _run(lambda: _offered_playback_rate(selected_frame, (2, 1.25)))
-            result['effective_rate'] = effective_rate
-        # Retain compatibility for explicitly requested legacy 1.25 playback.
-        if rate not in (1.0, 1.25, 2.0):
-            raise ValueError('Automatic playback supports 1, 1.25 or 2')
-        if rate == 1.25 and result['sample']['playback_rate'] != rate:
-            try:
-                result['rate_result'] = apply_owned_rate_debug_test.__wrapped__(rate)
-            except Exception as exc:
-                from .runtime_resilience import LoadingTransient
-                if isinstance(exc,LoadingTransient):raise
-                result['rate_result'] = {'changed':False, 'error_type':type(exc).__name__,'reason':str(exc)[:240]}
-        if minimize and not _state.get('headless', True):
-            result['window'] = ({'kept_visible':True} if _state.get('keep_window_visible') else minimize_owned_window.__wrapped__())
+        def apply_rate():
+            _check_gates(page)
+            return _select_public_rate(selected_frame, (rate,), accept_current=True)
+        rate_result = _run(apply_rate)
+        result['rate_result'] = rate_result
         completed=selected_completed()
         if completed:return completed
-        result['sample'] = _run(lambda: _watch_sample(selected_frame))
-        if result['sample']['playback_rate'] != effective_rate:
-            paused=control_owned_video.__wrapped__('pause')
-            result.update(status='rate_not_applied',requested_rate=rate,sample=paused['sample'],
+        sample, verified = result['sample'], False
+        if rate_result['applied']:
+            sample, verified = _run(
+                lambda: _verified_playback_sample(selected_frame, rate, lambda: _check_gates(page)))
+            completed=selected_completed()
+            if completed:return completed
+        if not rate_result['applied'] or sample['playback_rate'] != rate:
+            def retain_or_pause():
+                _check_gates(page)
+                original_rate = initial_sample['playback_rate']
+                current = _watch_sample(selected_frame)
+                def remains_playing(value):
+                    return (not value['paused'] and not value['ended']
+                            and value['playback_rate'] == original_rate)
+                if remains_playing(initial_sample) and remains_playing(current):
+                    current, advancing = _verified_playback_sample(
+                        selected_frame, original_rate, lambda: _check_gates(page))
+                    if remains_playing(current):
+                        return current, True, advancing
+                if not current['paused'] and not current['ended']:
+                    selected_frame.locator('.vjs-play-control').click(timeout=6000)
+                    current = _watch_sample(selected_frame)
+                return current, False, False
+            sample, continued, continuing_verified = _run(retain_or_pause)
+            result.update(status='rate_not_applied',requested_rate=rate,sample=sample,
+                          effective_rate=None,playback_verified=False,
+                          playback_continues=continued,continuing_playback_verified=continuing_verified,
                           error_code='REQUESTED_PLAYBACK_RATE_NOT_APPLIED',automatic_fallback=False)
-            _state.get('video_watch',{}).update(enabled=False,status='blocked',error='REQUESTED_PLAYBACK_RATE_NOT_APPLIED')
+            rate_result.update(actual_rate=sample['playback_rate'], applied=False, changed=False)
+            if not continued:
+                _state.get('video_watch',{}).update(enabled=False,status='blocked',error='REQUESTED_PLAYBACK_RATE_NOT_APPLIED')
             return result
+        result.update(requested_rate=rate,effective_rate=rate,sample=sample,playback_verified=verified)
+        _state['requested_playback_rate'] = rate
+        if minimize and not _state.get('headless', True):
+            result['window'] = ({'kept_visible':True} if _state.get('keep_window_visible') else minimize_owned_window.__wrapped__())
     if action == 'play':
         monitor_owned_video('start')
     return result
@@ -2129,46 +2201,17 @@ def minimize_owned_window() -> dict[str, Any]:
 
 @_serialized
 def set_owned_video_rate(rate: float = 1.25, native_html5: bool = False) -> dict[str, Any]:
-    """For 1.25: initialize playback then use the inspected player adapter automatically.
-
-    Native mode changes real playback only; never seek, mask events or alter reporting.
-    """
+    """Set a speed through the visible menu without starting paused media."""
     if rate not in (1.0, 1.25, 1.5, 2.0):
         raise ValueError("Unsupported requested UI rate")
-    if rate == 1.25:
-        # Backward-compatible entry: even callers asking native_html5 use the
-        # verified adapter; a bare playbackRate assignment is reset by this player.
-        result = control_owned_video.__wrapped__('play', bring_to_front=False, rate=rate)
-        return result.get('rate_result', {'changed':result['sample']['playback_rate'] == rate,
-                                         'actual_rate':result['sample']['playback_rate']})
     page = _require_page()
     def select():
         _check_gates(page)
         frame = _ordered_video_frame(page)
-        if native_html5:
-            video = frame.locator('video')
-            before = video.evaluate('v => ({rate:v.playbackRate,time:v.currentTime})')
-            video.evaluate('(v, rate) => { v.playbackRate = rate; }', rate)
-            frame.wait_for_timeout(1200)
-            after = video.evaluate('v => ({rate:v.playbackRate,time:v.currentTime})')
-            if after['rate'] == rate:
-                _state['requested_playback_rate'] = rate
-            return {'changed':after['rate'] == rate, 'method':'native_html5_once', 'before':before, 'after':after, 'automatic_retry':False, 'progress_modified':False}
-        button = frame.locator('button.vjs-playback-rate')
-        if button.count() != 1:
-            raise ValueError("Rate control missing or ambiguous")
-        button.hover(timeout=6000)
-        frame.wait_for_timeout(250)
-        menu = frame.locator('div.vjs-playback-rate .vjs-menu-item')
-        offered = menu.all_inner_texts()
-        chosen = [i for i, text in enumerate(offered) if text.strip().replace('x','').replace('×','') == str(rate).rstrip('0').rstrip('.')]
-        if len(chosen) != 1:
-            return {"changed":False, "requested_rate":rate, "offered_rates":offered,
-                    "actual_rate":frame.locator('video').evaluate('v => v.playbackRate'),
-                    "reason":"The current platform player does not offer the requested rate"}
-        menu.nth(chosen[0]).click(timeout=6000)
-        actual = frame.locator('video').evaluate('v => v.playbackRate')
-        return {"changed":actual == rate, "actual_rate":actual, "offered_rates":offered}
+        result = _select_public_rate(frame, (rate,), accept_current=True)
+        if result['applied']:
+            _state['requested_playback_rate'] = rate
+        return {**result, 'requested_rate': rate}
     return _run(select)
 
 
@@ -2616,10 +2659,11 @@ def load_batch_implementation(refresh: bool = False, completion_replay_policy:di
     if not refresh and (parallel_runner._active or batch_runner._state['status'] not in ('idle','stopped','completed')):
         raise ValueError('Batch already running; keep its implementation intact')
     if refresh:
-        from . import runtime_resilience, media_readiness, review_schema
+        from . import runtime_resilience, media_readiness, review_schema, session_handoff
         importlib.reload(runtime_resilience)
         importlib.reload(media_readiness)
         importlib.reload(review_schema)
+        importlib.reload(session_handoff)
         old_batch_tools=[t.__name__ for m in (batch_runner,parallel_runner) for t in m.TOOLS]
         batch_keys=('_lock','_wake','_thread','_state','_snapshot','_plan','_path','_rate')
         parallel_keys=('_lock','_rate_update_lock','_dispatch_deadline','_loop','_thread','_sessions','_states','_mode','_active','_local_account',
@@ -2654,21 +2698,36 @@ def claim_current_account() -> dict[str,Any]:
     return {'claimed':True,'account_id':account_id,'server_pid':os.getpid()}
 
 
-def _chapter_caption_key(page):
-    from urllib.parse import parse_qs,urlsplit
-    q={k.lower():v for k,v in parse_qs(urlsplit(page.url).query).items()}
-    return tuple((q.get(k) or [''])[0] for k in ('courseid','clazzid','chapterid'))
-
-
 @_serialized
-def read_owned_video_captions() -> dict[str, Any]:
-    """Read already-loaded subtitle cues of this chapter, without seeking or replay."""
+def read_owned_video_captions(quiz_observation_id: str | None = None) -> dict[str, Any]:
+    """Read already-loaded cues, or use only local evidence for an observed quiz."""
+    from . import caption_cache
+
+    account_id = _state.get('account_id')
+    account = _accounts.get(account_id)
+    username = account.username if account else None
+    if quiz_observation_id is not None:
+        observation = course_extension._observations.get(quiz_observation_id, {})
+        if (not username or observation.get('tab_id') != f'direct:{account_id}'
+                or observation.get('browser_id') != _BROWSER_ID):
+            return {'available': False, 'reason': 'QUIZ_CAPTION_OBSERVATION_UNAVAILABLE'}
+        chapter = caption_cache.chapter_from_url(observation.get('page_url',''))
+        scope = caption_cache.scope_for(username, chapter)
+        recent = _state.get('chapter_caption_cache',{}).get(scope)
+        cached = caption_cache.evidence_record(recent['source'], chapter, recent['tracks']) if recent else None
+        if cached is None:
+            cached = caption_cache.load(scope, chapter)
+        if not cached:
+            return {'available': False, 'reason': 'CHAPTER_CAPTION_CACHE_MISS'}
+        return {**cached, 'available': True, 'from_same_chapter_cache': True, 'seek_performed': False}
+
     page=_require_page()
     def read():
         _check_gates(page)
-        key=_chapter_caption_key(page)
+        chapter = caption_cache.chapter_from_url(page.url)
+        scope = caption_cache.scope_for(username, chapter)
         cache=_state.setdefault('chapter_caption_cache',{})
-        if all(key) and key in cache:return {**cache[key],'from_same_chapter_cache':True}
+        if scope in cache:return {**cache[scope],'from_same_chapter_cache':True}
         frames=[f for f in page.frames if not f.is_detached() and f.locator('video').count()==1]
         if len(frames)!=1:return {'available':False,'reason':'No unique chapter video'}
         frame=frames[0]
@@ -2691,9 +2750,10 @@ def read_owned_video_captions() -> dict[str, Any]:
         result['current_caption_text']=frame.locator('body').inner_text(timeout=2000)[-5000:]
         result['available']=any(t['cues'] for t in result['tracks'])
         result['seek_performed']=False
-        if result['available'] and all(key):
-            cache[key]=result
+        if result['available'] and scope is not None:
+            cache[scope]=result
             if len(cache)>20:cache.pop(next(iter(cache)))
+            caption_cache.queue_save(scope, caption_cache.evidence_record(page.url, chapter, result['tracks']))
         return result
     return _run(read)
 
@@ -2897,11 +2957,16 @@ def verify_runtime_resilience() -> dict[str, Any]:
     protected=all(r.backoff({},'isolated-selftest',ValueError(text)) is None
         for text in ('Face verification required','Pending submission','Browser worker timed out; outcome unknown'))
     constants=repr(batch._attention.__code__.co_consts)
+    dispatch_calls = batch._step.__code__.co_names
+    locked_step = getattr(batch, '_step_locked', None)
+    dispatch_current = ('_step_impl' in dispatch_calls or
+        ('_step_locked' in dispatch_calls and locked_step is not None
+         and '_step_impl' in locked_step.__code__.co_names))
     return {'ok':delays==[1,2,4,None] and protected and not fixture,
             'read_retry_delays':delays,'critical_guards_preserved':protected,
             'host_review_routing_loaded':'attention_owner' in constants,
             'batch_code_fingerprint':hashlib.sha256(marshal.dumps(batch._step.__code__)).hexdigest(),
-            'hot_dispatch_recovery_loaded':'_step_impl' in batch._step.__code__.co_names,
+            'hot_dispatch_recovery_loaded':dispatch_current,
             'production_state_modified':False,'browser_polled':False,'platform_write':False}
 
 
@@ -2998,7 +3063,7 @@ def refresh_desktop_implementation():
             namespace.setdefault('_dispatch_deadline', ContextVar('studyflow_dispatch_deadline', default=None))
             namespace.setdefault('_rate_update_lock', threading.Lock())
             namespace.setdefault('_pending_workspace_starts', [])
-            names=('_read_cached_status','_cached_status_call','_serialized_worker_call','_local','_remote','_run_all','start_account_workspace',
+            names=('_read_cached_status','_cached_status_call','_serialized_worker_call','_block_pending_verification','_local','_remote','_run_all','start_account_workspace',
                    'start_parallel_learning_batches','add_parallel_learning_accounts','parallel_account_tool',
                    'parallel_learning_status','set_parallel_playback_rate','retry_parallel_account')
             tree=ast.parse(Path(parallel_runner.__file__).read_text(encoding='utf-8'))
@@ -3029,6 +3094,11 @@ def refresh_owned_exam_adapter():
         if run and run.state == 'needs_attention':
             importlib.reload(exam)
             importlib.reload(owned_exam_recovery)
+            if run.error == 'UNANSWERED_NAVIGATION_OUTCOME_UNKNOWN':
+                importlib.reload(exam_browser)
+                importlib.reload(owned_exam)
+                return {'updated':True,'scope':'blank_navigation_readback','platform_write':False,
+                        'generation':_state.get('generation'),'save_state_preserved':True}
             return {'updated':True,'scope':'readback_parser_only','platform_write':False,
                     'generation':_state.get('generation'),'save_state_preserved':True}
         for module in (quiz, exam, exam_browser, owned_exam, exam_finish, exam_capture):
@@ -3196,17 +3266,212 @@ TOOLS = (start_owned_exam_capture,owned_exam_capture_status,stop_owned_exam_capt
 
 
 @_serialized
-def enter_selected_exam(course_name:str) -> dict[str,Any]:
-    """Click the uniquely visible named exam in the currently owned exam list."""
-    page=_require_page()
+def enter_selected_exam(course_name:str, confirm_start:bool=False) -> dict[str,Any]:
+    """Open an exam's instructions or confirm one native start and read back its destination."""
+    from urllib.parse import parse_qsl
+    from playwright.sync_api import Error as BrowserError, TimeoutError as BrowserTimeout
+    from .exam import EXAM_PATH
+    from .exam_browser import PREVIEW_PATH, attempt_key
+
+    notes_path = '/exam-ans/exam/test/examcode/examnotes'
+    list_path = '/exam-ans/mooc2/exam/exam-list'
+
+    def result(status, **details):
+        return {'ok':status in ('exam_started', 'exam_notes_open'), 'status':status,
+                'course':course_name, 'clicked':False, 'click_attempted':False,
+                'exam_started':status == 'exam_started',
+                'start_outcome_pending':status == 'exam_start_pending',
+                'verification_not_bypassed':True, **details}
+
+    def endpoint(url):
+        parsed = urlparse(url)
+        if (parsed.scheme == 'https' and (parsed.hostname or '').endswith('.chaoxing.com')
+                and parsed.username is None and parsed.password is None):
+            return parsed
+        return None
+
+    def scope_key(parsed):
+        query = parse_qsl(parsed.query, keep_blank_values=True)
+        def field(*names):
+            values = {value for name, value in query if name.lower() in names}
+            return next(iter(values)) if len(values) == 1 else ''
+        return field('courseid'), field('classid', 'clazzid'), field('examid')
+
+    def visible(control):
+        return control.count() == 1 and control.is_visible()
+
     def enter():
-        if urlparse(page.url).path!='/exam-ans/mooc2/exam/exam-list':
-            raise ValueError('Current page must be the exam list')
-        _check_gates(page)
-        target=page.get_by_text(course_name,exact=True)
-        if target.count()!=1 or not target.is_visible():raise ValueError('Exam title is missing or ambiguous')
-        target.click(timeout=8000)
-        return {'clicked':True,'course':course_name,'verification_not_bypassed':True}
+        context = _state.get('context')
+        if context is None:
+            return result('exam_browser_unavailable')
+        generation = _state.get('generation')
+        selected = _state.get('exam_entry_course')
+        if selected not in (None, course_name) or (confirm_start and selected != course_name):
+            return result('exam_selection_mismatch')
+
+        prior = _state.get('owned_exam_run')
+        graded = prior is not None and prior.state in ('graded', 'submitted')
+        prior_identity = prior.identity[1:] if prior is not None else None
+        list_page = _state.get('page')
+        list_url = endpoint(list_page.url) if list_page is not None and not list_page.is_closed() else None
+        list_scope = scope_key(list_url)[:2] if list_url and list_url.path == list_path else ()
+        if not all(list_scope):
+            list_scope = ()
+        saved_scope = _state.get('exam_entry_scope', ())
+        scope = list_scope or (saved_scope[2:] if saved_scope[:2] == (generation, course_name) else ())
+
+        attempt = _state.get('exam_notes_start_attempt')
+        attempted = ()
+        if attempt and attempt[0] == generation:
+            attempted_url = endpoint(attempt[1])
+            if attempted_url and attempted_url.path == notes_path:
+                key = scope_key(attempted_url)
+                if all(key) and (scope == key[:2] or (not scope and selected == course_name)):
+                    attempted = key
+        if attempted and graded and attempted == prior_identity[:3]:
+            attempted = ()
+
+        def observe(expected=()):
+            notes, answers = [], []
+            for page in context.pages:
+                if page.is_closed():
+                    continue
+                url = page.url
+                parsed = endpoint(url)
+                if parsed is None:
+                    continue
+                try:
+                    if parsed.path == notes_path:
+                        key = scope_key(parsed)
+                        if (all(key) and (not scope or key[:2] == scope)
+                                and visible(page.get_by_text(course_name, exact=True)) and page.url == url):
+                            notes.append((page, key))
+                    elif parsed.path in (EXAM_PATH, PREVIEW_PATH):
+                        try:
+                            identity = attempt_key(url)[1:]
+                        except ValueError:
+                            continue
+                        if ((scope and identity[:2] != scope)
+                                or (graded and identity == prior_identity)):
+                            continue
+                        answers.append((page, url, identity))
+                except BrowserError:
+                    continue
+
+            key = expected or attempted or (notes[0][1] if len(notes) == 1 else ())
+            matching = []
+            for page, url, identity in answers:
+                try:
+                    if key and identity[:3] != key:
+                        continue
+                    if (not key or (not scope and not notes)) and not (scope and identity == prior_identity) and not visible(
+                            page.get_by_text(course_name, exact=True)):
+                        continue
+                    if page.locator('.singleQuesId[data]').count() and page.url == url:
+                        matching.append((page, url, identity))
+                except BrowserError:
+                    continue
+            return notes, matching
+
+        def reconciled(notes, answers, *, show_notes=True):
+            if len(answers) > 1 or (show_notes and not answers and len(notes) > 1):
+                return result('exam_destination_ambiguous')
+            if answers:
+                page, url, identity = answers[0]
+                if prior is not None and not graded and identity != prior_identity:
+                    return result('exam_active_keep_browser')
+                try:
+                    _check_gates(page)
+                except BrowserError:
+                    return None
+                if not page.is_closed() and page.url == url:
+                    _state['exam_entry_scope'] = (generation, course_name, *identity[:2])
+                    return result('exam_started', readback_verified=True)
+            if show_notes and notes:
+                return result('exam_notes_open', confirmation_required=True)
+            return None
+
+        def after_click(expected=(), *, show_notes, click_error):
+            deadline = time.monotonic() + 3
+            while True:
+                observed = reconciled(*observe(expected), show_notes=show_notes)
+                if observed is not None:
+                    return observed
+                if time.monotonic() >= deadline:
+                    break
+                anchor = next((page for page in context.pages if not page.is_closed()), None)
+                try:
+                    if anchor is None:
+                        context.wait_for_event('page', timeout=150)
+                    else:
+                        anchor.wait_for_timeout(150)
+                except BrowserTimeout:
+                    continue
+                except BrowserError:
+                    if anchor is None:
+                        break
+            return result('exam_list_entry_pending' if show_notes else 'exam_start_pending',
+                          click_error_type=click_error)
+
+        notes, answers = observe()
+        known = reconciled(notes, answers, show_notes=not confirm_start or len(notes) > 1)
+        if known is not None:
+            if known['ok']:
+                _state.pop('exam_list_entry_attempt', None)
+            return known
+        if attempted and (confirm_start or not notes):
+            return result('exam_start_pending')
+        if prior is not None and not graded:
+            return result('exam_active_keep_browser')
+        if _state.get('submit_attempted') or course_extension._pending:
+            return result('exam_submission_pending')
+
+        if confirm_start:
+            if len(notes) != 1:
+                return result('exam_notes_missing')
+            page, key = notes[0]
+            if graded and key == prior_identity[:3]:
+                return result('exam_already_graded')
+            scope = key[:2]
+            _state['exam_entry_scope'] = (generation, course_name, *scope)
+            notes_url = page.url
+            _check_gates(page)
+            consent = page.get_by_role('radio', name='我已阅读并同意', exact=True)
+            control = page.get_by_role('link', name='进入考试', exact=True)
+            if not visible(consent) or not visible(control):
+                return result('exam_notes_controls_unavailable')
+            consent.check(timeout=4000)
+            _check_gates(page)
+            if page.url != notes_url:
+                return result('exam_notes_changed')
+            known = reconciled(*observe(key), show_notes=False)
+            if known is not None:
+                return known
+            _state['exam_notes_start_attempt'] = (generation, notes_url)
+        else:
+            if not list_scope:
+                return result('exam_list_required')
+            _check_gates(list_page)
+            control = list_page.get_by_text(course_name, exact=True)
+            if not visible(control):
+                return result('exam_title_missing_or_ambiguous')
+            receipt = (generation, course_name, *scope)
+            if _state.get('exam_list_entry_attempt') == receipt:
+                return result('exam_list_entry_pending')
+            _state['exam_entry_course'] = course_name
+            _state['exam_entry_scope'] = receipt
+            _state['exam_list_entry_attempt'] = receipt
+            key = ()
+
+        click_error = None
+        try:
+            control.click(timeout=8000)
+        except BrowserError as exc:
+            click_error = type(exc).__name__
+        observed = after_click(key, show_notes=not confirm_start, click_error=click_error)
+        if observed['ok'] and not confirm_start:
+            _state.pop('exam_list_entry_attempt', None)
+        return {**observed, 'clicked':click_error is None, 'click_attempted':True}
     return _run(enter)
 
 TOOLS=(*TOOLS,open_course_exam,enter_selected_exam,close_account_workspace)

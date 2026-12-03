@@ -104,7 +104,8 @@ def recover_chapter_submission_readback(account_id:str):
             frame=frames[0]
             html,url=frame.content(),frame.url
             tab_id='direct:'+account_id
-            if not d._worker_failed and any(q['type_hint']=='short_answer' for q in pending['observation']['questions']):
+            questions=(pending.get('observation') or {}).get('questions') or []
+            if not d._worker_failed and any(q.get('type_hint')=='short_answer' for q in questions):
                 receipt=[node for node in frame.get_by_text('待批阅', exact=True).all() if node.is_visible()]
                 edit=[node for node in frame.get_by_text('修改答案', exact=True).all() if node.is_visible()]
                 if len(receipt)==1 and len(edit)==1:

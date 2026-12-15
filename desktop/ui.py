@@ -177,7 +177,7 @@ def build_ui(w):
     w.log_raw=QPlainTextEdit();w.log_raw.setReadOnly(True);w.log_raw.setMaximumHeight(220);w.log_raw.hide();ll.addWidget(w.log_raw)
     from homework_panel import HomeworkPanel
     w.nav.addItem('作业完成检测')
-    homework = page('作业完成检测', '逐门检查作业列表。选择账号可查看已交、待做和待核实的明细。')
+    homework = page('作业完成检测', '检测账号后，选中下方作业明细，点击“处理所选作业”即可答题或核验结果。')
     w.homework = HomeworkPanel(w)
     homework.addWidget(w.homework, 1)
     w.nav.addItem('使用帮助')

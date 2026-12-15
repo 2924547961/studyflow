@@ -24,7 +24,7 @@ ALLOWED = frozenset({'parallel_learning_status', 'parallel_account_tool',
     'setup_learning_accounts', 'configure_smtp_sender', 'smtp_notification_status',
     'desktop_accounts', 'desktop_account_tool', 'start_parallel_learning_batches', 'desktop_report_state',
     'import_accounts','login_accounts','configure_desktop_preferences','start_account_workspace','desktop_application'})
-ROUTED = frozenset({'runtime_health','defer_current_learning_task','recover_current_task','recover_chapter_submission_readback','browser_status','inspect_current_task','observe_chapter_quiz',
+ROUTED = frozenset({'homework_workflow','runtime_health','defer_current_learning_task','recover_current_task','recover_chapter_submission_readback','browser_status','inspect_current_task','observe_chapter_quiz',
     'read_owned_exam_observation',
     'refresh_owned_exam_adapter',
     'verify_owned_exam_saved_answer',
@@ -161,6 +161,9 @@ def desktop_account_tool(account_id: str, tool_name: str, arguments: dict | None
             return submission_readback.recover_chapter_submission_readback(account_id)
         except Exception as exc:
             return {'recovered':False,'error_type':type(exc).__name__,'reason':str(exc)[:180],'submission_replayed':False}
+    if tool_name=='homework_workflow':
+        from .homework_flow import homework_workflow
+        return homework_workflow(account_id,**(arguments or {}))
     if tool_name not in ROUTED: raise ValueError('ROUTE_NOT_ALLOWED')
     p.REVIEW_TOOLS.update(ROUTED)
     if account_id not in tasks._accounts: raise ValueError('UNKNOWN_ACCOUNT')
@@ -377,6 +380,9 @@ def install_handler():
     if 'desktop_account_tool' in {t.name for t in server._tool_manager.list_tools()}:
         server.remove_tool('desktop_account_tool')
     server.add_tool(desktop_account_tool)
+    from .homework_flow import homework_workflow
+    if 'homework_workflow' not in {t.name for t in server._tool_manager.list_tools()}:
+        server.add_tool(homework_workflow)
     from .application_service import desktop_application
     if 'desktop_application' in {t.name for t in server._tool_manager.list_tools()}:
         server.remove_tool('desktop_application')

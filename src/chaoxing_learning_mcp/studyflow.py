@@ -45,9 +45,7 @@ def route_learning_task(task_type: Literal['course', 'quiz', 'video', 'deadlines
     """
     routes = {
         'inventory': (['list_accounts', 'list_courses', 'inspect_course'], ['explicitly selected own-account HTTP inventory; no browser control, playback or answer submission']),
-        'homework': (['attach_course_browser', 'inspect_homework_browser'],
-                     ['existing single Edge tab', 'fresh homework-list URL and DOM',
-                      'nonempty homework requires a verified homework-specific adapter; no chapter/exam submission fallback']),
+        'homework': (['homework_workflow'], ['list, open, read/image, host review, fill, explicit submit and verify; no replay']),
         'course': (['list_courses', 'inspect_course'], ['logged-in account_id']),
         'quiz': (['get_chapter_quiz', 'submit_chapter_quiz'],
                  ['logged-in account_id', 'study_url', 'fresh quiz_token and reviewed answers before submission']),
@@ -190,8 +188,8 @@ def capabilities() -> dict[str, Any]:
                              "verification_9010_latches_account": True,
                              "automatic_code_refresh": "before inspect_course; no transport restart",
                              "playback_or_submission": False},
-        "homework_transport": {"tools": [t.__name__ for t in homework.TOOLS],
-                               "inventory_only": True, "automatic_submission_supported": False,
+        "homework_transport": {"tools": [t.__name__ for t in homework.TOOLS]+["homework_workflow"],
+                               "inventory_only": False, "reviewed_submission": True, "automatic_submission_supported": False,
                                "nonempty_inventory": "explicit observed links, pending/submitted status and deadline labels; unsupported layouts unknown",
                                "deadline_tools": [t.__name__ for t in workflow_support.TOOLS],
                                "active_reminder_service": False},
@@ -295,7 +293,8 @@ def refresh_direct_implementation(discard_unsubmitted_plan: bool = False) -> dic
 
 from . import runtime_lifecycle
 
-for tool in (runtime_updates.implementation_status, runtime_updates.refresh_inventory_implementation, *course_tasks.TOOLS, *exam_tasks.TOOLS, *course_extension.TOOLS, *course_cdp.TOOLS, *course_direct.TOOLS, *batch_runner.TOOLS, *parallel_runner.TOOLS, *learning_flow.TOOLS, *homework.TOOLS, *workflow_support.TOOLS, *qq_mail.TOOLS, *smtp_notifications.TOOLS):
+from .homework_flow import homework_workflow
+for tool in (homework_workflow,runtime_updates.implementation_status, runtime_updates.refresh_inventory_implementation, *course_tasks.TOOLS, *exam_tasks.TOOLS, *course_extension.TOOLS, *course_cdp.TOOLS, *course_direct.TOOLS, *batch_runner.TOOLS, *parallel_runner.TOOLS, *learning_flow.TOOLS, *homework.TOOLS, *workflow_support.TOOLS, *qq_mail.TOOLS, *smtp_notifications.TOOLS):
     if tool_enabled(tool.__name__):server.tool()(tool)
 
 

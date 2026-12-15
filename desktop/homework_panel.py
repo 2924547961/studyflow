@@ -154,7 +154,9 @@ class HomeworkPanel(QWidget):
         self.all_button.clicked.connect(lambda: self.start(self.window.rows))
         self.current_button = QPushButton('检测当前账号')
         self.current_button.clicked.connect(lambda: self.start([self.window.selected()]))
-        for button in (self.all_button, self.current_button):
+        self.work_button = QPushButton('处理所选作业')
+        self.work_button.clicked.connect(self.open_assignment)
+        for button in (self.all_button, self.current_button, self.work_button):
             button.setMinimumHeight(42)
             bar.addWidget(button)
         bar.addStretch()
@@ -170,6 +172,15 @@ class HomeworkPanel(QWidget):
         self.details.setAccessibleName('所选账号作业明细')
         layout.addWidget(self.details, 1)
         self.setMinimumHeight(420)
+
+    def open_assignment(self):
+        from homework_dialog import show_homework
+        from PyQt6.QtWidgets import QMessageBox
+        row=self.details.currentRow()
+        if row<0 or self.details.item(row,2).text() not in ('待做','已交'):
+            QMessageBox.information(self,'课程作业','请先检测账号，再选择一行待做或已交作业。')
+            return
+        show_homework(self.window,self.details.item(row,0).text(),self.details.item(row,1).text())
 
     def select_account(self):
         item = self.accounts.item(self.accounts.currentRow(), 0)

@@ -299,3 +299,9 @@ For a host-independent loopback bridge, explicitly launch `python -B -m chaoxing
 - Stage notices list newly confirmed videos, each quiz score (and individual item points when captured), verified remaining task counts and remaining target courses. Unknown counts stay unknown.
 - 22 obsolete/diagnostic tool entrypoints are omitted from default discovery. Internal adapters and tests remain intact. Set `STUDYFLOW_ENABLE_LEGACY_TOOLS=1` only for explicit compatibility needs; exams, SMTP, face screenshots and submission guards remain enabled.
 - The SDK bridge supports `__tools__` for actual tool-discovery verification. Starting this service does not import credentials or resume a paused course.
+
+## Codex 技能
+
+将 [chaoxing-exam-mcp](skills/chaoxing-exam-mcp/SKILL.md) 所在的整个目录复制到 ~/.codex/skills/ 下，保留 agents、references 和 scripts。文档中的 <STUDYFLOW_ROOT> 指本仓库根目录。技能需要搭配已连接的 studyflow MCP 服务使用。
+
+[普通作业流程](skills/chaoxing-exam-mcp/references/homework-web.md)涵盖读题、草稿、填写、图片上传和提交回查。请先核对全部答案并明确确认提交，结果不明时仅回查。

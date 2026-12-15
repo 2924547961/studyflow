@@ -1,0 +1,5 @@
+interface:
+  display_name: "学程 MCP · StudyFlow"
+  short_description: "超星多账号并行、1.25倍与动态调度、故障隔离和小时学习邮件"
+policy:
+  allow_implicit_invocation: true
